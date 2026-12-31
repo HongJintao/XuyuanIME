@@ -53,7 +53,7 @@
 
 ## 发布与运营待办
 
-- GitHub 仓库此前 main 停在 v3.0.0，本次推送会把 v3.1.0 + v3.2.0 源码/文档一起补齐。
-- Release 附件：`XuyuanIME-v3.2.0.zip`（约 147 MB，含离线语音模型）；需发布后核对资产大小与 md5。
-- 实机验证（天池 Windows）：右 Alt 长按、标点各档、Ctrl+Alt+L 记词需在真机 Windows 上复测（Linux 交叉编译环境只能跑纯逻辑单测）。
+- ~~GitHub 仓库此前 main 停在 v3.0.0~~ → 2026-12-31 已同步 v3.1.0 + v3.2.0 并发布 Release `v3.2.0`（附件 `XuyuanIME-v3.2.0.zip` 147,256,867 B）。
+- 实机验证（天池 Windows）：右 Alt 长按、标点各档、Ctrl+Alt+L 记词、热词偏置需在真机 Windows 上复测（Linux 交叉编译环境只能跑纯逻辑单测）。
 - docs/ROADMAP.md 需随每次版本更新；`docs/FAQ.md` / `docs/BUILD.md` 在仓库里仍是 v3.0 口径，后续可补 v3.2。
+- 学习词库 `learned_hotwords.txt` 尚未纳入词库导出 zip（P2-3）。
