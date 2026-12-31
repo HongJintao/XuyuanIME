@@ -18,6 +18,14 @@ Type `jintiantianqihenhao` → `今天天气很好`; commit `今天` → the can
 
 ## What's new in v3.4.0
 
+- **Voice commands** (default on) — say a whole-sentence command: 换行 / 新段落 / 删除上句 / 发送 (newline, new paragraph, delete last utterance, send); executes the action instead of typing the words. Only triggers when the entire final utterance is a command; `voice_commands`.
+- **WASAPI capture with fallback** — prefers WASAPI shared mode (16 kHz mono via AUTOCONVERTPCM), optional exclusive mode with `wasapi_exclusive=1`; falls back to waveIn automatically. `audio_backend=auto|wasapi|wavein`.
+- **Wordbook zip includes learned words** — exported zip now contains `learned_hotwords.txt`; importing merges it back with deduplication.
+- **Hot reload** — `paste_mode`, `append_space`, `voice_commands` now reload with the existing punctuation / learning / streaming / cleanup / voice-bar style hot reload.
+- **Date difference tool** — `2026-12-31 - 2026-01-01=` → `364 天` / `52 周 0 天`; supports `-`, `/`, `.` and Chinese date formats.
+
+## What's new in v3.3.0
+
 - **Streaming voice commit** — in push-to-talk mode, only the stable prefix across frames is committed while you speak; the final pass reconciles with the polished text and backspaces to fix mismatches.
 - **Spoken-text cleanup** — optional local rules strip filler words, merge stutters, and honor self-corrections (`不对，改成…`); off by default.
 - **Candidate-bar mini tools** — inline math (`2200+167+15=`), unit conversion (`5kg=`, `36c=`), `date=` / `time=` / `week=`, `rq` / `sj` / `xq`, and emoji/punctuation candidates (`weixiao` → 😊).
@@ -38,7 +46,7 @@ Type `jintiantianqihenhao` → `今天天气很好`; commit `今天` → the can
 
 - **Predictive association** — after committing a word, context-bigram predictions appear; pick with `1-9`, chain them, keep writing.
 - **DIY look** — candidate window & voice bar: font, size, corner radius, padding, gaps, opacity, colours; 5 candidate themes + 3 voice-bar themes (settings UI or plain `settings.ini`).
-- **Wordbook system** — export your user dictionary as `.zip` (`词库.md` + `user_dict.tsv` + `hotwords.txt`) or `.md`; import `.zip/.md/.txt/.tsv`; one-click online update of a hot-word feed (`dicts/hotwords_feed.txt`) from a configurable URL.
+- **Wordbook system** — export your user dictionary as `.zip` (`词库.md` + `user_dict.tsv` + `hotwords.txt` + `learned_hotwords.txt`) or `.md`; import `.zip/.md/.txt/.tsv`; one-click online update of a hot-word feed (`dicts/hotwords_feed.txt`) from a configurable URL.
 - **Pro interfaces** — swap any sherpa-onnx streaming model by editing `config.ini` (`model_dir`, encoder/decoder/joiner/tokens, decoding method, beam paths, provider); engine knobs `max_cands`, `lm_lambda`, `assoc`.
 - **Settings center** — 6 tabs: Input / Appearance / Wordbook / Voice / Advanced / About (version, build date, license, changelog).
 - **Voice bar** — live input-level meter, "open settings…" tray item, device / endpoint / hotkey settings.
