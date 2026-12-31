@@ -19,7 +19,12 @@ jobs:
           fetch-depth: 0
       - name: Download sync bundle
         run: |
-          curl -fL --retry 3 -o /tmp/sync.zip 'https://aka.doubaocdn.com/s/wawbji7x1i'
+          ok=0
+          for i in $(seq 1 10); do
+            if curl --http1.1 -fL --connect-timeout 30 --max-time 300 --retry 2 -o /tmp/sync.zip 'https://aka.doubaocdn.com/s/wawbji7x1i'; then ok=1; break; fi
+            echo "sync download attempt $i failed"; sleep 6
+          done
+          test "$ok" = "1"
           unzip -o -q /tmp/sync.zip -d .
       - name: Commit and push
         run: |
@@ -30,7 +35,12 @@ jobs:
           git push origin HEAD:main
       - name: Download release asset and verify
         run: |
-          curl -fL --retry 3 -o /tmp/XuyuanIME-v3.3.0.zip 'https://aka.doubaocdn.com/s/hTPpQUxxVN'
+          ok=0
+          for i in $(seq 1 12); do
+            if curl --http1.1 -fL --connect-timeout 30 --max-time 600 --retry 2 -o /tmp/XuyuanIME-v3.3.0.zip 'https://aka.doubaocdn.com/s/hTPpQUxxVN'; then ok=1; break; fi
+            echo "release download attempt $i failed"; sleep 8
+          done
+          test "$ok" = "1"
           echo 'd2240d298baeb4877d4c0b38bd6e132556213c5dab8b6a5f5daae1dad9a5853e  /tmp/XuyuanIME-v3.3.0.zip' | sha256sum -c -
       - name: Publish release
         env:
