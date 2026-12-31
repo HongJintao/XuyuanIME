@@ -18,7 +18,7 @@
 | 文档 | CHANGELOG / release-notes-v3.4 / README / README.en / ROADMAP / FAQ / BUILD / ARCHITECTURE / 安装说明 / TODO / 本文件 / WORKLOG | ✅ 已完成 |
 | 交叉编译 | `bash scripts/build_ime.sh`（DLL 1,713,664 B / Settings 902,656 B / Setup 740,352 B / Selftest 1,586,176 B）与 `bash src/voiceime/build.sh`（XuyuanIME.exe 956,928 B） | ✅ 通过 |
 | 品牌清理 | 发布前 grep 确认仓库与发布包无其它输入法品牌名 | ✅ 已完成 |
-| 打包推送 | stage `XuyuanIME-v3.4.0` + GitHub main + Release v3.4.0 | ⏳ 进行中 |
+| 打包推送 | stage `XuyuanIME-v3.4.0` + GitHub main + Release v3.4.0（`XuyuanIME-v3.4.0.zip` 147,355,090 B · SHA256 `cd92ae7c4dcbd0232b997a29e79031103d7c6f5272efe56d5c56cf6c87207a45`） | ✅ 已发布：<https://github.com/HongJintao/XuyuanIME/releases/tag/v3.4.0> |
 
 ## 已知边界 / 待实机验证
 
