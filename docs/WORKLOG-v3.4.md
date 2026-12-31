@@ -30,4 +30,4 @@
    - WASAPI GUID 未实例化导致链接 undefined symbol，头文件加 `INITGUID`。
    - 学习词库导入写回时 BOM 可能导致重复，读写前统一剥离 `U+FEFF`。
 9. 验证：`test_voice_p2` 29/29、`test_voice_p1` 57/57、`test_voice_core` 48/48、引擎自检 pass=71 fail=0；`bash scripts/build_ime.sh` 与 `bash src/voiceime/build.sh` 通过（产物大小见 PROGRESS-v3.4.md）。
-10. 打包推送：组装 `stage/XuyuanIME-v3.4.0` 并压缩为 `XuyuanIME-v3.4.0.zip`；同步包 `sync-v3.4.0.zip` 推送 main，Release v3.4.0 创建成功并校验附件 SHA256 与本地一致，临时 workflow 已清理。
+10. 打包推送：组装 `stage/XuyuanIME-v3.4.0` 并压缩为 `XuyuanIME-v3.4.0.zip`（147,356,444 B，SHA256 `c1d987095173051eb7080fbcddb517ab7131ad1b9ae8fac1bc6a140d0e93a3e6`）；修正 CHANGELOG v3.4.0 与英文 README 后重打发布包，同步包推送 main，Release 附件已覆盖并校验摘要一致，临时 workflow 已清理。
