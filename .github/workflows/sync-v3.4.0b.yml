@@ -1,0 +1,79 @@
+name: sync-v3.4.0b
+on:
+  push:
+    paths:
+      - '.github/workflows/sync-v3.4.0b.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Sync sources and docs first
+        run: |
+          set -euo pipefail
+          curl --http1.1 -fL --connect-timeout 30 --max-time 120 --retry 3 -o /tmp/sync.zip "https://aka.doubaocdn.com/s/BznRxsXuB2"
+          rm -rf /tmp/sync && mkdir -p /tmp/sync
+          unzip -o -q /tmp/sync.zip -d /tmp/sync
+          cp -a /tmp/sync/. .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: sync v3.4.0 sources and docs" || echo "no changes"
+          git push origin HEAD:main
+          echo "SYNC_DONE"
+
+      - name: Download release asset with multi-connection
+        run: |
+          set -euo pipefail
+          rm -f /tmp/XuyuanIME-v3.4.0.zip
+          if ! command -v aria2c >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq aria2 || true
+          fi
+          if command -v aria2c >/dev/null 2>&1; then
+            aria2c -x 16 -s 16 -k 1M --max-tries=10 --retry-wait=5 --connect-timeout=30 --timeout=60 --dir=/tmp --out=XuyuanIME-v3.4.0.zip "https://aka.doubaocdn.com/s/LjzzTS5U78" || true
+          fi
+          if [ ! -s /tmp/XuyuanIME-v3.4.0.zip ]; then
+            for i in $(seq 1 20); do
+              if curl --http1.1 -C - -fL --connect-timeout 30 --max-time 180 --retry 1 -o /tmp/XuyuanIME-v3.4.0.zip "https://aka.doubaocdn.com/s/LjzzTS5U78"; then break; fi
+              echo "curl release attempt $i failed"; sleep 5
+            done
+          fi
+          echo "cd92ae7c4dcbd0232b997a29e79031103d7c6f5272efe56d5c56cf6c87207a45  /tmp/XuyuanIME-v3.4.0.zip" | sha256sum -c -
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git checkout main
+          git pull --rebase origin main
+          if gh release view v3.4.0 >/dev/null 2>&1; then
+            gh release upload v3.4.0 /tmp/XuyuanIME-v3.4.0.zip --clobber
+          else
+            gh release create v3.4.0 /tmp/XuyuanIME-v3.4.0.zip \
+              --title "许愿输入法 v3.4.0「会听话 · 稳采集 · 更顺手」" \
+              --notes-file release-notes-v3.4.md
+          fi
+          echo "RELEASE_DONE v3.4.0"
+
+      - name: Cleanup temp workflows
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git checkout main
+          git pull --rebase origin main
+          git rm -f .github/workflows/sync-v3.4.0.yml .github/workflows/sync-v3.4.0b.yml || true
+          git commit -m "chore: remove temp release workflows" || echo "no changes"
+          git push origin HEAD:main
