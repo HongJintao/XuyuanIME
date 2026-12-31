@@ -18,6 +18,9 @@ g++ -O2 -std=c++17 -Wall -Wextra -I src/voiceime -I src/ime tests/test_voice_cor
 
 g++ -O2 -std=c++17 -Wall -Wextra -I src/voiceime -I src/ime tests/test_voice_p1.cpp -o /tmp/test_voice_p1 && /tmp/test_voice_p1
 # ALL PASS: 57 passed, 0 failed
+
+g++ -O2 -std=c++17 -Wall -Wextra -I src/voiceime -I src/ime tests/test_voice_p2.cpp -o /tmp/test_voice_p2 && /tmp/test_voice_p2
+# ALL PASS: 29 passed, 0 failed
 ```
 
 ## 2. 引擎自检（Linux 本机）
@@ -46,14 +49,15 @@ bash scripts/build_ime.sh
 ```bash
 bash src/voiceime/build.sh
 # 产物：release/XuyuanIME/XuyuanIME.exe
+# 链接库含 -lwinmm -lole32 -lmmdevapi -luuid（v3.4 WASAPI 采集）
 ```
 
 ## 5. 组装发布包
 
-发布包结构（见 Release 附件 `XuyuanIME-v3.3.0.zip`）：
+发布包结构（见 Release 附件 `XuyuanIME-v3.4.0.zip`）：
 
 ```
-XuyuanIME-v3.3.0/
+XuyuanIME-v3.4.0/
   install.bat / install.ps1 / uninstall.* / backup.* / restore.* / settings.bat
   XuyuanIME-IME.dll  XuyuanIME-Settings.exe  XuyuanIME-IME-Setup.exe  XuyuanIME-IME-Selftest.exe
   dict/{dictionary.bin,bigram.bin}

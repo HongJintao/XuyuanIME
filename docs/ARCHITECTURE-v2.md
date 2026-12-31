@@ -1,6 +1,6 @@
 # 许愿输入法 v3 架构说明
 
-> v2 时代定的文件名沿用至今（`docs/ARCHITECTURE-v2.md`），内容已更新到 v3.3.0。
+> v2 时代定的文件名沿用至今（`docs/ARCHITECTURE-v2.md`），内容已更新到 v3.4.0。
 
 ## 组件
 
@@ -21,9 +21,9 @@
 - 数据目录：`%APPDATA%\XuyuanIME`
   - `settings.ini`：`[general]` 输入参数（fuzzy_mask / abbrev / prefix / lm / assoc / page_size / max_cands / lm_lambda / tools）、`[ui]` 候选窗样式、`[feed]` 热梗更新源
   - `user_dict.tsv`：用户词 / 导入词 / 热梗词（权重合并，即时落盘）
-  - `learned_hotwords.txt`：v3.2 纠错学习词库（重启语音条后参与识别前偏置）
+  - `learned_hotwords.txt`：v3.2 纠错学习词库（重启语音条后参与识别前偏置；v3.4 起纳入词库 zip 导出/导入）
 - 语音条配置：`XuyuanIME\config.ini`
-  - `[general]` 热键 / 线程 / 上屏方式 / 断句 / 设备 / `intercept_win_h` / `punct_mode` / `hold_hotkey` / `learn_hotkey` / `learn_corrections` / `live_commit` / `spoken_cleanup`
+  - `[general]` 热键 / 线程 / 上屏方式 / 断句 / 设备 / `intercept_win_h` / `punct_mode` / `hold_hotkey` / `learn_hotkey` / `learn_corrections` / `live_commit` / `spoken_cleanup` / `voice_commands` / `audio_backend` / `wasapi_exclusive`
   - `[asr]` 模型目录与四个模型文件 / 解码方式 / beam / provider / 最长单句 / `hotwords_bias` / `hotwords_score`
   - `[ui]` 语音条字体、字号、圆角、不透明度、配色
   - `[window]` 悬浮条位置
@@ -52,13 +52,13 @@ n_words × { float freq | u8 nsyll | u8 wlen | u16 syll[nsyll] | utf8 word }
 
 - `text_service.cpp`：`ITfKeyEventSink` / `ITfComposition` / `ITfEditSession`；每按键比对 `settings.ini` mtime 热加载 `[general]` 与 `[ui]`
 - 智能联想状态机：上屏后进入 predict 状态，`1-9` 选词 → 链式；Esc / Backspace / 其他按键退出
-- 联想栏小工具（v3.3）：组合态把 `tool_candidates.h` 产出的 `rq/sj/xq` 与 emoji/标点候选与引擎候选合并显示（工具候选置顶）；非组合态按 `=` 不吞键，用 `kOpToolEval` 同步编辑会话读取光标前 96 个 UTF-16 单元求值，接受后用 `kOpToolReplace` 原位替换
+- 联想栏小工具（v3.3/v3.4）：组合态把 `tool_candidates.h` 产出的 `rq/sj/xq` 与 emoji/标点候选与引擎候选合并显示（工具候选置顶）；非组合态按 `=` 不吞键，用 `kOpToolEval` 同步编辑会话读取光标前 96 个 UTF-16 单元求值（算术 / 单位换算 / 日期差），接受后用 `kOpToolReplace` 原位替换
 - `candidate_window.cpp`：GDI 自绘圆角候选窗，`CandidateStyle` + `SetStyle`；`opacity < 100` 才加 `WS_EX_LAYERED`
 - `touch_keyboard.h`：Win10/Win11 触摸键盘的 VK / PUA 翻页键（0xF003 / 0xF004）与触控布局适配
 
 ## 语音条
 
-- 录音（waveIn 共享模式）→ sherpa-onnx 流式 Zipformer 中文 int8 识别（边录边出字）→ 终稿管线：热词替换 →（可选）口语整理 → 标点判定引擎 → 可选尾空格 → 上屏（SendInput Unicode 或剪贴板粘贴）
+- 录音（v3.4 优先 WASAPI 共享/可选独占，失败自动回退 waveIn 共享）→ sherpa-onnx 流式 Zipformer 中文 int8 识别（边录边出字）→ 终稿先判定语音指令（`voice_commands.h`，整句换行/新段落/删除上句/发送）→ 否则走终稿管线：热词替换 →（可选）口语整理 → 标点判定引擎 → 可选尾空格 → 上屏（SendInput Unicode 或剪贴板粘贴）
 - v3.3 流式上屏（`stream_core.h`）：点按模式把跨两帧稳定前缀增量 `SendUnicodeText`；收尾 `PlanFinalReconcile` 计算退格数与后缀，不一致自动退格修正
 - v3.2 口语整理（`cleanup_core.h`）：改口截断、卡壳合并、句首口头语清理、标点整理；默认关闭
 - 按住说话：默认右 Alt，`hold_hotkey` 可改/可关；按住期间其它键自动取消手势

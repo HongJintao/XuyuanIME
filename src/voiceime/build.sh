@@ -16,7 +16,7 @@ mkdir -p "$OUT"
 "$TC/bin/x86_64-w64-mingw32-clang++" -O2 -std=c++17 -municode -mwindows -static \
     -I"$SHERPA/include" \
     xuyuan.cpp xuyuan.res "$SHERPA/lib/sherpa-onnx-c-api.lib" \
-    -lwinmm -luser32 -lgdi32 -lshell32 \
+    -lwinmm -luser32 -lgdi32 -lshell32 -lole32 -lmmdevapi -luuid \
     -o "$OUT/XuyuanIME.exe"
 ls -la "$OUT/XuyuanIME.exe"
 echo "OK: $OUT/XuyuanIME.exe"

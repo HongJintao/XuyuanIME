@@ -42,6 +42,8 @@
 #include "learn_core.h"            // v3.2：人机共驾——纠错选词提取 / 热词偏置编码
 #include "stream_core.h"           // v3.3 P1-1：语音流式上屏稳定前缀 / 收尾对账
 #include "cleanup_core.h"          // v3.3 P1-2：口语整理规则引擎
+#include "voice_commands.h"        // v3.4 P2-1：语音指令解析
+#include "wasapi_capture.h"        // v3.4 P2-2：WASAPI 采集后端（Windows）
 
 // ---------------------------------------------------------------- constants
 static const wchar_t* kWndClass  = L"XuyuanIME_FloatingBar";
@@ -112,6 +114,11 @@ static bool g_hotwordsBias = true;
 static float g_hotwordsScore = 1.5f;
 static bool g_spokenCleanup = false;                   // v3.3 P1-2：口语整理（默认关）
 static bool g_liveCommit = true;                       // v3.3 P1-1：点按模式边说边出字（默认开）
+static bool g_voiceCommands = true;                    // v3.4 P2-1：语音指令（换行/发送等，默认开）
+static std::wstring g_audioBackend = L"auto";          // v3.4 P2-2：auto | wasapi | wavein
+static bool g_wasapiExclusive = false;                 // v3.4 P2-2：WASAPI 独占模式
+static void ShowToast(const std::wstring& msg, ULONGLONG ms = 4200);
+static bool TryExecuteVoiceCommand(const std::wstring& raw, bool clearLive);
 static std::wstring g_liveCommitted;                   // 本次说话已流式上屏的前缀（worker 线程）
 static std::wstring g_livePrevPartial;                 // 上一帧识别结果（worker 线程）
 static std::string g_hotwordsBufUtf8;                   // 持久化：sherpa recognizer 持有指针
@@ -333,6 +340,9 @@ static void EnsureDefaultConfig() {
     IniWriteInt(L"general", L"learn_corrections", 1);     // v3.2：纠错学习回流（0 关闭）
     IniWriteInt(L"general", L"live_commit", 1);           // v3.3：点按模式流式上屏（边说边出字）
     IniWriteInt(L"general", L"spoken_cleanup", 0);        // v3.3：口语整理（默认关闭）
+    IniWriteInt(L"general", L"voice_commands", 1);        // v3.4：语音指令（换行/新段落/删除上句/发送）
+    IniWriteStr(L"general", L"audio_backend", L"auto");   // v3.4：auto | wasapi | wavein
+    IniWriteInt(L"general", L"wasapi_exclusive", 0);      // v3.4：1 = WASAPI 独占模式（失败自动回退）
     IniWriteStr(L"general", L"endpoint_silence", L"0.8"); // 持续监听：静音多少秒后自动断句
     IniWriteInt(L"general", L"input_device", -1);        // -1 = 系统默认录音设备；启动日志会列出可用索引
     IniWriteInt(L"general", L"intercept_win_h", 0);      // 1 = 拦截 Win+H 打开许愿语音条
@@ -417,6 +427,9 @@ static void LoadBehaviorFromIni() {
     g_learnEnabled = IniInt(L"general", L"learn_corrections", 1) != 0;
     g_liveCommit = IniInt(L"general", L"live_commit", 1) != 0;
     g_spokenCleanup = IniInt(L"general", L"spoken_cleanup", 0) != 0;
+    g_voiceCommands = IniInt(L"general", L"voice_commands", 1) != 0;
+    g_clipboardMode = (IniStr(L"general", L"paste_mode", L"sendinput") == L"clipboard");
+    g_appendSpace = IniInt(L"general", L"append_space", 0) != 0;
 }
 
 // v3.2：按住说话热键（单键，允许 RAlt/LAlt/RCtrl/LCtrl/RShift/LShift/Space/F1-F24 等；留空/off 关闭）
@@ -485,12 +498,69 @@ static void RecorderStop() {
 static void RecorderThread() {
     const int BUF_SAMPLES = 960;  // 60ms @16k
     const int NBUF = 4;
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    auto pushFloats = [](std::vector<float>& f) {
+        int n = (int)f.size();
+        float sum = 0.0f;
+        for (int k = 0; k < n; k++) sum += f[(size_t)k] * f[(size_t)k];
+        // 录音电平：RMS → 0..1（平滑），驱动语音条电平条
+        float rms = (n > 0) ? sqrtf(sum / (float)n) : 0.0f;
+        float lv = std::min(1.0f, rms * 12.0f);
+        float prev = g_level.load();
+        g_level.store(prev * 0.55f + lv * 0.45f);
+        if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+        {
+            std::lock_guard<std::mutex> l(g_mu);
+            if (g_audioQ.size() < 64) g_audioQ.push_back(std::move(f));
+        }
+        g_cv.notify_one();
+    };
+
+    auto clearMicError = []() {
+        std::lock_guard<std::mutex> l(g_uiMu);
+        if (g_errorText.find(L"麦克风") != std::wstring::npos) g_errorText.clear();
+        if (g_errorText.find(L"录音") != std::wstring::npos) g_errorText.clear();
+    };
 
     for (;;) {
         {
             std::unique_lock<std::mutex> lk(g_recMu);
             g_recCv.wait(lk, [] { return g_recWant || g_quit.load(); });
             if (g_quit.load()) break;
+        }
+
+        // v3.4 P2-2：优先 WASAPI（auto/wasapi），不可用时自动回退 waveIn
+        bool allowWasapi = _wcsicmp(g_audioBackend.c_str(), L"wavein") != 0;
+        if (allowWasapi) {
+            WasapiCapture cap;
+            std::wstring werr;
+            if (cap.Start(g_inputDevice, g_wasapiExclusive, &werr)) {
+                Log(L"recorder: WASAPI started (exclusive=%d device=%d) %s",
+                    (int)g_wasapiExclusive, g_inputDevice, werr.c_str());
+                {
+                    std::lock_guard<std::mutex> l(g_recMu);
+                    g_recActive = true;
+                }
+                clearMicError();
+                for (;;) {
+                    {
+                        std::lock_guard<std::mutex> l(g_recMu);
+                        if (!g_recWant) break;
+                    }
+                    std::vector<float> f;
+                    if (cap.Read(f, 30) && !f.empty()) pushFloats(f);
+                }
+                cap.Stop();
+                g_level.store(0.0f);
+                {
+                    std::lock_guard<std::mutex> l(g_recMu);
+                    g_recActive = false;
+                    if (g_recWant) g_recWant = false;
+                }
+                continue;
+            }
+            Log(L"recorder: WASAPI unavailable (%s), fallback waveIn", werr.c_str());
         }
 
         WAVEFORMATEX wfx;
@@ -537,11 +607,8 @@ static void RecorderThread() {
             std::lock_guard<std::mutex> l(g_recMu);
             g_recActive = true;
         }
-        // 清除“麦克风不可用”类错误
-        {
-            std::lock_guard<std::mutex> l(g_uiMu);
-            if (g_errorText.find(L"麦克风") != std::wstring::npos) g_errorText.clear();
-        }
+        clearMicError();
+        Log(L"recorder: waveIn started (device=%d)", g_inputDevice);
 
         waveInStart(hwi);
 
@@ -561,24 +628,8 @@ static void RecorderThread() {
                         int n = (int)(h.dwBytesRecorded / 2);
                         std::vector<float> f((size_t)n);
                         const short* p = (const short*)h.lpData;
-                        float sum = 0.0f;
-                        for (int k = 0; k < n; k++) {
-                            f[(size_t)k] = (float)p[k] / 32768.0f;
-                            sum += f[(size_t)k] * f[(size_t)k];
-                        }
-                        // 录音电平：RMS → 0..1（平滑），驱动语音条电平条
-                        {
-                            float rms = (n > 0) ? sqrtf(sum / (float)n) : 0.0f;
-                            float lv = std::min(1.0f, rms * 12.0f);
-                            float prev = g_level.load();
-                            g_level.store(prev * 0.55f + lv * 0.45f);
-                            if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
-                        }
-                        {
-                            std::lock_guard<std::mutex> l(g_mu);
-                            if (g_audioQ.size() < 64) g_audioQ.push_back(std::move(f));
-                        }
-                        g_cv.notify_one();
+                        for (int k = 0; k < n; k++) f[(size_t)k] = (float)p[k] / 32768.0f;
+                        pushFloats(f);
                         h.dwFlags &= ~WHDR_DONE;
                         h.dwBytesRecorded = 0;
                         waveInAddBuffer(hwi, &h, sizeof(WAVEHDR));
@@ -599,6 +650,7 @@ static void RecorderThread() {
             if (g_recWant) g_recWant = false;
         }
     }
+    CoUninitialize();
 }
 
 // ---------------------------------------------------------------- text output
@@ -845,6 +897,7 @@ static void RememberEmitted(const std::wstring& text) {
 }
 
 static void EmitText(std::wstring text) {
+    if (g_voiceCommands && TryExecuteVoiceCommand(text, false)) return;
     text = BuildFinalText(text);
     if (text.empty()) return;
     Log(L"EMIT: %s", text.c_str());
@@ -874,8 +927,57 @@ static void SendBackspaces(int n) {
     Sleep(10);
 }
 
+// v3.4 P2-1：整段终稿命中语音指令时直接执行动作（不插入文字）
+static bool TryExecuteVoiceCommand(const std::wstring& raw, bool clearLive) {
+    if (!g_voiceCommands) return false;
+    xuyuan::VoiceCommand cmd = xuyuan::ParseVoiceCommand(raw);
+    if (cmd == xuyuan::VoiceCommand::None) return false;
+    if (clearLive && !g_liveCommitted.empty()) {
+        SendBackspaces(xuyuan::CountBackspaces(g_liveCommitted));
+    }
+    g_liveCommitted.clear();
+    g_livePrevPartial.clear();
+    switch (cmd) {
+        case xuyuan::VoiceCommand::NewLine:
+            SendKeyTap(VK_RETURN);
+            ShowToast(L"语音指令：换行");
+            break;
+        case xuyuan::VoiceCommand::NewParagraph:
+            SendKeyTap(VK_RETURN);
+            Sleep(15);
+            SendKeyTap(VK_RETURN);
+            ShowToast(L"语音指令：新段落");
+            break;
+        case xuyuan::VoiceCommand::DeleteLast: {
+            std::wstring last;
+            {
+                std::lock_guard<std::mutex> l(g_uiMu);
+                last = g_lastEmitted;
+            }
+            if (!last.empty()) {
+                int n = xuyuan::CountBackspaces(last);
+                SendBackspaces(n);
+                RememberEmitted(L"");
+                ShowToast(L"语音指令：已删除上句");
+            } else {
+                ShowToast(L"没有可删除的上句");
+            }
+            break;
+        }
+        case xuyuan::VoiceCommand::Send:
+            SendKeyTap(VK_RETURN);
+            ShowToast(L"语音指令：发送");
+            break;
+        default:
+            return false;
+    }
+    Log(L"VOICE_CMD: %s", xuyuan::VoiceCommandName(cmd));
+    return true;
+}
+
 // v3.3 P1-1：点按模式收尾——已流式上屏部分与最终文本对账，前缀一致只补尾，不一致退格修正
 static void EmitPointFinal(const std::wstring& raw) {
+    if (g_voiceCommands && TryExecuteVoiceCommand(raw, true)) return;
     std::wstring committed = g_liveCommitted;
     g_liveCommitted.clear();
     g_livePrevPartial.clear();
@@ -1157,7 +1259,7 @@ static void ToggleCont() {
 }
 
 // v3.2：语音条短暂提示（4 秒后自动回到待机文案）
-static void ShowToast(const std::wstring& msg, ULONGLONG ms = 4200) {
+static void ShowToast(const std::wstring& msg, ULONGLONG ms) {
     {
         std::lock_guard<std::mutex> l(g_uiMu);
         g_toast = msg;
@@ -2109,6 +2211,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (g_endpointSilence > 5.0f) g_endpointSilence = 5.0f;
     }
     g_inputDevice = IniInt(L"general", L"input_device", -1);
+    g_audioBackend = IniStr(L"general", L"audio_backend", L"auto");
+    g_wasapiExclusive = IniInt(L"general", L"wasapi_exclusive", 0) != 0;
     g_interceptWinH = IniInt(L"general", L"intercept_win_h", 0) != 0;
 
     // [asr] 语音模型参数（高级接口）

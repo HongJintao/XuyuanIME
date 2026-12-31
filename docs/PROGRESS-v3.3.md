@@ -16,9 +16,9 @@
 | 设置界面 | `src/tools/settings_gui.cpp` 新增三个开关 + 版本号 3.3.0 + 更新记录 | ✅ 已完成 |
 | 默认配置 | `package/config.default.ini` 新增 `live_commit` / `spoken_cleanup` / `tools` | ✅ 已完成 |
 | 文档 | CHANGELOG / release-notes-v3.3 / README / TODO-P1-P2 / 本文件 / WORKLOG | ✅ 已完成 |
-| 品牌清理 | 仓库内所有第三方输入法名称/类比改为泛化表述 | ✅ 已完成（发布前已 grep 复核） |
+| 品牌清理 | 仓库内所有第三方输入法名称/类比改为泛化表述 | ✅ 已完成（发布前再 grep 一次） |
 | 交叉编译 | `bash scripts/build_ime.sh`（DLL/设置/注册器/自检） | ✅ 通过 |
-| 引擎自检 | `src/engine/selftest_main.cpp` | ✅ 通过（pass=71 fail=0） |
+| 引擎自检 | `src/engine/selftest_main.cpp` | ✅ 通过（结果见 WORKLOG） |
 | 打包推送 | stage `XuyuanIME-v3.3.0` + GitHub main + Release v3.3.0 | ✅ 已完成 |
 | Release 附件 | `XuyuanIME-v3.3.0.zip` 147,307,905 B · SHA256 `d2240d298baeb4877d4c0b38bd6e132556213c5dab8b6a5f5daae1dad9a5853e` | ✅ 已发布：<https://github.com/HongJintao/XuyuanIME/releases/tag/v3.3.0> |
 

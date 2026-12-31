@@ -1,6 +1,6 @@
 # 待办清单 · P1 / P2（v3.2 后落地）
 
-> P0 已进入 v3.2.0（见 `CHANGELOG.md` / `docs/PROGRESS-v3.2.md`）；P1 已进入 v3.3.0（见 `docs/PROGRESS-v3.3.md`）。
+> P0 已进入 v3.2.0（见 `CHANGELOG.md` / `docs/PROGRESS-v3.2.md`）；P1 已进入 v3.3.0（见 `docs/PROGRESS-v3.3.md`）；P2 已进入 v3.4.0（见 `docs/PROGRESS-v3.4.md`）。
 > 本文件只记「还没做、以后要做」的事，以及已砍掉的项，避免上下文被压缩后丢失。
 
 ## 用户明确砍掉、不再排期的项
@@ -14,26 +14,25 @@
 - [x] **P1-3 联想栏小工具**：行内四则运算/括号/百分号/除零保护（`2200+167+15=`）；单位换算（长度/重量/温度/数据/时间）；`date=` / `time=` / `now=` / `week=` 与中文关键字；拼音候选 `rq/sj/xq` + emoji/常用标点精确映射（`weixiao`→😊 等）；开关 `tools`（默认开）。
 - 实现位置：`src/voiceime/stream_core.h`、`src/voiceime/cleanup_core.h`、`src/ime/tool_candidates.h`，单测 `tests/test_voice_p1.cpp`。
 
-## P2：体验与差异化（待排期）
+## P2（✅ 已完成，v3.4.0）
 
 ### P2-1 语音指令
-- 识别「换行」「新段落」「删除上句」「发送」并直接执行动作，而不是把词写上去。
-- 建议与 P1-2 共用一句「指令解析」层，可单测；注意只在整段终稿时执行，避免误触发。
+- [x] 整句终稿识别「换行 / 新段落 / 删除上句 / 发送」并直接执行动作：`src/voiceime/voice_commands.h` 纯逻辑 + `xuyuan.cpp` `TryExecuteVoiceCommand`；只在整句是指令时触发，流式已上屏先退格再执行；`voice_commands` 开关默认开，单测 `tests/test_voice_p2.cpp`。
 
 ### P2-2 麦克风独占 / 降噪
-- 用 WASAPI 独占或通信模式，缓解放歌/会议背景音时识别率下降。
-- 现有录音：`waveInOpen`（共享模式）；需要新增 WASAPI 采集后端与回退逻辑。
+- [x] 新增 WASAPI 采集后端 `src/voiceime/wasapi_capture.h`：默认共享模式（AUTOCONVERTPCM 16k 单声道），`wasapi_exclusive=1` 可试独占；设备不支持/失败自动回退共享，再失败回退原 waveIn 路径；`audio_backend=auto|wasapi|wavein`，`xuyuan.log` 记录实际后端。
 
 ### P2-3 个人词库 / 常用语跨设备
-- 不做账号与云端（要服务端、有隐私负担），继续走 `.zip` 导出 + 网盘/同步盘同步文件，把「离线优先、数据在自己手里」做成卖点。
-- 可将 `learned_hotwords.txt` 一并纳入导出包（v3.2 新增文件，尚未进 zip 导出）。
+- [x] 继续离线 zip + 同步盘方案；zip 导出新增 `learned_hotwords.txt`，导入 zip 时自动合并去重。
 
 ### P2-4 保留并强化 DIY 优势
-- 候选框/语音条主题、热词、标点风格、纠错学习开关全部走 config.ini，保持「纯文本配置可批量下发」。
-- 设置页语音条配置目前需重开 XuyuanIME.exe 生效：可考虑把标点风格/纠错/流式/口语开关统一做成立即热重载（v3.2 已做标点/学习开关热重载，热键、热词偏置、流式、口语整理仍需重启）。
+- [x] 主题/热词/标点/纠错/流式/口语/上屏方式/尾空格/语音指令全部走纯文本 ini；`LoadBehaviorFromIni` 扩展热重载 `paste_mode` / `append_space` / `voice_commands`（其余原有热重载项保持）。
+- [ ] 仍需重启语音条才生效：热键、模型目录与四个模型文件、`hotwords_bias`/`hotwords_score`、`input_device`、`audio_backend`、`wasapi_exclusive`、`endpoint_silence`（模型与设备重建成本高，暂不做热切换）。
 
-### P2-5 小工具继续扩展（候选）
-- 汇率/多单位一步换算、复杂日期差（`2026-12-31 - 2026-01-01=`）、剪贴板历史等，按需再加。
+### P2-5 小工具继续扩展
+- [x] 日期差：`2026-12-31 - 2026-01-01=` → `364 天` / `52 周 0 天`（支持 `-` `/` `.` 与中文年月日、闰年校验）。
+- [x] 多单位一步换算保持（`5kg=` → 10 斤 / lb / g 等）。
+- [ ] 汇率换算（需联网，与纯离线定位冲突，暂不做）与剪贴板历史（待按需再加）。
 
 ## 明确不做 / 反面清单
 
@@ -45,6 +44,6 @@
 
 ## 发布与运营待办
 
-- 实机验证（Windows）：v3.3.0 的流式上屏、口语整理、行内计算/单位换算/日期/emoji 候选需在真机 Windows 上复测（Linux 交叉编译环境只能跑纯逻辑单测）。
-- docs/ROADMAP.md 需随每次版本更新；`docs/FAQ.md` / `docs/BUILD.md` 需补 v3.3 口径。
-- 学习词库 `learned_hotwords.txt` 尚未纳入词库导出 zip（P2-3）。
+- 实机验证（Windows）：v3.3.0 的流式上屏、口语整理、行内计算/单位换算/日期/emoji 候选，以及 v3.4.0 的 WASAPI 采集、语音指令按键注入、词库 zip 学习词库导入导出需在真机 Windows 上复测（Linux 交叉编译环境只能跑纯逻辑单测）。
+- docs/ROADMAP.md / FAQ / BUILD / ARCHITECTURE 已补 v3.4 口径。
+- v3.4.0 发布后待办：Windows 实机听测 WASAPI 共享/独占与 waveIn 回退日志；v3 设置中心界面截图补拍。

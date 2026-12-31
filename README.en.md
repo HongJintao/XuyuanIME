@@ -10,13 +10,13 @@ Type `jintiantianqihenhao` → `今天天气很好`; commit `今天` → the can
 
 ## Download
 
-[Releases · v3.3.0](https://github.com/HongJintao/XuyuanIME/releases/tag/v3.3.0) — single asset `XuyuanIME-v3.3.0.zip` (~150 MB): self-built IME + offline voice bar + model + install / backup / uninstall scripts + source + hot-word feed.
+[Releases · v3.4.0](https://github.com/HongJintao/XuyuanIME/releases/tag/v3.4.0) — single asset `XuyuanIME-v3.4.0.zip` (~150 MB): self-built IME + offline voice bar + model + install / backup / uninstall scripts + source + hot-word feed.
 
 1. Unzip, run `install.bat` (accept UAC; old VoiceIME data in `%APPDATA%\VoiceIME` is migrated to `%APPDATA%\XuyuanIME`).
 2. Press `Win+Space` in any text box and pick **许愿输入法**.
 3. Type `nihao` → Space to commit; press `1-9` after committing to try predictive association.
 
-## What's new in v3.3.0
+## What's new in v3.4.0
 
 - **Streaming voice commit** — in push-to-talk mode, only the stable prefix across frames is committed while you speak; the final pass reconciles with the polished text and backspaces to fix mismatches.
 - **Spoken-text cleanup** — optional local rules strip filler words, merge stutters, and honor self-corrections (`不对，改成…`); off by default.
@@ -47,8 +47,8 @@ Type `jintiantianqihenhao` → `今天天气很好`; commit `今天` → the can
 
 ## Status (honest)
 
-- Engine self-test `XuyuanIME-IME-Selftest.exe`: **71/71 pass** (Linux build); Windows real-device validation for v3.3 TSF interactions is still pending.
-- Pure-logic unit tests: `tests/test_voice_core.cpp` 48/48, `tests/test_voice_p1.cpp` 57/57.
+- Engine self-test `XuyuanIME-IME-Selftest.exe`: **71/71 pass** (Linux build); Windows real-device validation for v3.3/v3.4 interactions (WASAPI capture, voice command key injection, zip learning-word import/export) is still pending.
+- Pure-logic unit tests: `tests/test_voice_core.cpp` 48/48, `tests/test_voice_p1.cpp` 57/57, `tests/test_voice_p2.cpp` 29/29.
 - v2 screenshots in the README were captured on a real Windows 11 machine. The new v3 UI screenshots and click-through tests are pending.
 
 ## Build (Linux → Windows cross compile)

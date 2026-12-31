@@ -10,10 +10,10 @@
 ![MIT](https://img.shields.io/badge/license-MIT-green)
 ![离线](https://img.shields.io/badge/离线-零联网-blueviolet)
 ![零运行时](https://img.shields.io/badge/第三方运行时-不需要-orange)
-![版本](https://img.shields.io/badge/version-v3.3.0-ff69b4)
+![版本](https://img.shields.io/badge/version-v3.4.0-ff69b4)
 
 > ⭐ **如果它让你觉得「输入法还能这么玩」，点个 Star 就是对这个项目最大的加油。**
-> 下载：[Releases · v3.3.0](https://github.com/HongJintao/XuyuanIME/releases/tag/v3.3.0)（唯一附件 `XuyuanIME-v3.3.0.zip`，解压即用）
+> 下载：[Releases · v3.4.0](https://github.com/HongJintao/XuyuanIME/releases/tag/v3.4.0)（唯一附件 `XuyuanIME-v3.4.0.zip`，解压即用）
 
 ---
 
@@ -44,7 +44,7 @@
 |---|---|---|
 | 整句选词 | 词频 + 用户词 | **词频 + 用户词 + 上下文 bigram 语言模型**（λ 可调） |
 | 上屏之后 | 结束 | **智能联想**：按上下文预测下一个词，`1-9` 选，可链式一路写 |
-| 打字累了 | 无 / 联网语音 | **本地离线流式语音**：悬浮语音条，点按 / 持续监听 / 按住说话，自动断句加标点，热词偏置 + 改词学习 |
+| 打字累了 | 无 / 联网语音 | **本地离线流式语音**：悬浮语音条，点按 / 持续监听 / 按住说话，边说边出字，自动标点，语音指令（换行/发送等），热词偏置 + 改词学习 |
 | 外貌 | 官方给啥用啥 | **候选框 + 语音条全 DIY**：字体、字号、配色、圆角、间距、不透明度，5 套预设 + 自定义 |
 | 词库 | 云同步（你的词是别人的） | **用户词库导入导出**（zip / md / tsv），热梗词库**在线一键更新** |
 | 新词热梗 | 等官方慢更新 | 仓库维护的 `dicts/hotwords_feed.txt`（2024–2026 热梗/年度流行语），可换任意更新源 |
@@ -78,7 +78,7 @@
 
 ## 📦 下载安装（3 步上手）
 
-到 [Releases · v3.3.0](https://github.com/HongJintao/XuyuanIME/releases/tag/v3.3.0) 下载 **`XuyuanIME-v3.3.0.zip`**（约 150 MB，含自研输入法 + 离线语音条与模型 + 安装/备份/卸载脚本 + 源码 + 热梗词库）。
+到 [Releases · v3.4.0](https://github.com/HongJintao/XuyuanIME/releases/tag/v3.4.0) 下载 **`XuyuanIME-v3.4.0.zip`**（约 150 MB，含自研输入法 + 离线语音条与模型 + 安装/备份/卸载脚本 + 源码 + 热梗词库）。
 
 1. 解压 zip，双击 **`install.bat`**（弹 UAC 点「是」；会自动把旧版 VoiceIME 的数据迁移到 `%APPDATA%\XuyuanIME`）
 2. 任意输入框按 `Win+空格` 切到「**许愿输入法**」
@@ -109,7 +109,7 @@
 ## 📚 词库系统：你的词，你能带走
 
 **导出**（设置 → 词库 → 导出词库）
-- `.zip`：`词库.md`（人可读、可分享、可进 Git）+ `user_dict.tsv`（机器可读）+ `hotwords.txt`（语音热词替换表）
+- `.zip`：`词库.md`（人可读、可分享、可进 Git）+ `user_dict.tsv`（机器可读）+ `hotwords.txt`（语音热词替换表）+ `learned_hotwords.txt`（v3.4 纠错学习词库）
 - `.md`：就是一张 Markdown 表格
 
 ```markdown
@@ -168,6 +168,11 @@ hold_hotkey=RAlt                ; v3.2 按住说话：按住说、松开上屏�
 punct_mode=full                 ; v3.2 标点风格：full | sentence | space | off
 learn_hotkey=Ctrl+Alt+L         ; v3.2 记住改词热键
 learn_corrections=1             ; v3.2 纠错学习开关
+live_commit=1                   ; v3.3 点按模式流式上屏
+spoken_cleanup=0                ; v3.3 口语整理
+voice_commands=1                ; v3.4 语音指令：整句「换行 / 新段落 / 删除上句 / 发送」直接执行
+audio_backend=auto              ; v3.4 采集后端：auto | wasapi | wavein
+wasapi_exclusive=0              ; v3.4 1 = 尝试 WASAPI 独占（失败自动回退）
 
 [asr]
 hotwords_bias=1                 ; v3.2 识别前热词偏置（自动切 modified_beam_search）
@@ -177,13 +182,21 @@ hotwords_score=1.5              ; v3.2 热词偏置权重 0.1-5.0
 换任意 sherpa-onnx 流式模型：把模型文件夹放进 `XuyuanIME\models\`，在「设置 → 高级」或 ini 里改 `model_dir` 与四个文件名即可。
 热词替换：`hotwords.txt` 每行 `原文=>替换成`，保存即热加载；v3.2 起也会作为识别前偏置的加权词表。
 
+## 🎤 v3.4 语音升级
+
+- **语音指令**（默认开）：整句说「换行 / 新段落 / 删除上句 / 发送」直接执行动作，不把词写上去；只在整句是指令时触发，流式已上屏的指令会先退格再执行。
+- **WASAPI 采集**：默认优先 WASAPI 共享模式（自动重采样 16k），`wasapi_exclusive=1` 可试独占；失败自动回退 waveIn。`audio_backend=auto|wasapi|wavein` 可强制指定，日志 `xuyuan.log` 记录实际后端。
+- **词库 zip 升级**：导出新增 `learned_hotwords.txt`，导入自动合并去重，换机/同步盘可带着学习词库走。
+- **配置热重载**：标点 / 纠错 / 流式 / 口语 / 上屏方式 / 尾空格 / 语音指令 / 语音条外观保存即生效；热键、模型、设备、断句时长仍需重启语音条。
+- **日期差小工具**：`2026-12-31 - 2026-01-01=` → `364 天` / `52 周 0 天`（支持 `-` `/` `.` 与中文年月日）。
+
 ## 🎤 v3.2 语音三件套
 
 - **自动标点**：`punct_mode` 四档可调（完整标点 / 仅句末 / 空格 / 关闭）。完整档会给连接词、语气词、时间条件短语断句，补问号感叹号，`以及` 前短 `和` 变顿号，英文数字结尾用半角标点；已有标点不重复补。
 - **按住说话**：默认按住右 `Alt` 说，松开自动结束上屏；设置里可改键或填 `off` 关闭。按住期间按别的键会自动取消手势并把按键补发给系统（不破坏 Alt+Tab）。
 - **人机共驾**：识别前用 `hotwords.txt` 替换目标 + 学习词库做热词偏置（tokens 缺字的词自动跳过并写日志）；语音上屏后把词改对并选中，按 `Ctrl+Alt+L`，程序对比上次上屏文本提取新词，写入 `%APPDATA%\XuyuanIME\learned_hotwords.txt`，重启语音条后参与识别偏置。
 
-详细未做事项（P1/P2）见 [docs/TODO-P1-P2.md](docs/TODO-P1-P2.md)。
+历史待办与剩余可选项见 [docs/TODO-P1-P2.md](docs/TODO-P1-P2.md)。
 
 ---
 

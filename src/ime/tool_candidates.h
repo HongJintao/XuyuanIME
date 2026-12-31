@@ -211,6 +211,76 @@ inline bool ToolConvertUnit(const std::wstring& core, std::vector<std::wstring>&
     return !out.empty();
 }
 
+// v3.4 P2-5：日期差（如 2026-12-31 - 2026-01-01= → 364 天 / 52 周 0 天）
+inline bool ToolParseDate(const std::wstring& raw, int& y, int& m, int& d) {
+    std::wstring s = ToolTrim(raw);
+    if (s.empty()) return false;
+    // 允许 YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD / YYYY年M月D日
+    std::wstring digits;
+    int parts[3] = {0, 0, 0};
+    int np = 0;
+    size_t i = 0;
+    while (i < s.size() && np < 3) {
+        size_t j = i;
+        while (j < s.size() && s[j] >= L'0' && s[j] <= L'9') ++j;
+        if (j == i) return false;
+        parts[np++] = (int)wcstol(s.substr(i, j - i).c_str(), nullptr, 10);
+        i = j;
+        if (np < 3) {
+            if (i >= s.size()) return false;
+            wchar_t sep = s[i];
+            if (sep != L'-' && sep != L'/' && sep != L'.' && sep != L'年' && sep != L'月') return false;
+            ++i;
+            if (sep == L'年' && i < s.size() && s[i] == L'月') ++i;   // 2026年月? 防御
+        }
+    }
+    if (np != 3) return false;
+    // 末尾允许「日」字
+    if (i < s.size()) {
+        if (!(i + 1 == s.size() && s[i] == L'日')) return false;
+    }
+    y = parts[0]; m = parts[1]; d = parts[2];
+    if (y < 1900 || y > 2200 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+    static const int kDays[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    int dim = kDays[m - 1];
+    bool leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    if (m == 2 && leap) dim = 29;
+    return d <= dim;
+}
+
+inline long long ToolDaysFromCivil(int y, int m, int d) {
+    // Howard Hinnant 的 days_from_civil 算法：1970-01-01 → 0
+    y -= (m <= 2) ? 1 : 0;
+    const long long era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = (unsigned)(y - era * 400);
+    const unsigned doy = (unsigned)((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1);
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (long long)doe - 719468;
+}
+
+inline bool ToolDateDiff(const std::wstring& core, std::vector<std::wstring>& out) {
+    // 找顶层减号（两侧为日期）
+    size_t p = core.find(L'-');
+    while (p != std::wstring::npos) {
+        std::wstring left = ToolTrim(core.substr(0, p));
+        std::wstring right = ToolTrim(core.substr(p + 1));
+        int y1 = 0, m1 = 0, d1 = 0, y2 = 0, m2 = 0, d2 = 0;
+        if (ToolParseDate(left, y1, m1, d1) && ToolParseDate(right, y2, m2, d2)) {
+            long long days = ToolDaysFromCivil(y1, m1, d1) - ToolDaysFromCivil(y2, m2, d2);
+            long long ad = days < 0 ? -days : days;
+            wchar_t b[64];
+            if (days < 0) swprintf(b, 64, L"-%lld 天", ad);
+            else swprintf(b, 64, L"%lld 天", ad);
+            out.push_back(b);
+            swprintf(b, 64, L"%lld 周 %lld 天", ad / 7, ad % 7);
+            out.push_back(b);
+            return true;
+        }
+        p = core.find(L'-', p + 1);
+    }
+    return false;
+}
+
 inline std::wstring ToolWeekday(const SYSTEMTIME& st) {
     static const wchar_t* kNames[7] = {L"星期日", L"星期一", L"星期二", L"星期三", L"星期四", L"星期五", L"星期六"};
     return kNames[st.wDayOfWeek % 7];
@@ -291,7 +361,13 @@ inline bool ToolEvaluateBeforeCaret(const std::wstring& beforeWithEq, const SYST
         return true;
     }
 
-    // 2) 单位换算（core = 数字+单位）
+    // 2) 日期差（core 形如 2026-12-31 - 2026-01-01）
+    if (ToolDateDiff(core, out)) {
+        consumed = (int)seg.size();
+        return true;
+    }
+
+    // 3) 单位换算（core = 数字+单位）
     if (ToolConvertUnit(core, out)) {
         consumed = (int)seg.size();
         return true;

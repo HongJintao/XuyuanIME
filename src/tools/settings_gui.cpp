@@ -22,7 +22,7 @@
 #include <cstring>
 
 static const wchar_t* kTitle      = L"许愿输入法 · 设置";
-static const wchar_t* kVersion    = L"3.3.0";
+static const wchar_t* kVersion    = L"3.4.0";
 static const wchar_t* kBuildDate  = L"2026-12-31";
 static const wchar_t* kRepoUrl    = L"https://github.com/HongJintao/XuyuanIME";
 static const wchar_t* kReleasesUrl = L"https://github.com/HongJintao/XuyuanIME/releases";
@@ -64,7 +64,7 @@ enum {
     IDC_V_WINH = 1328, IDC_V_MODELDIR = 1329, IDC_V_BROWSE = 1330,
     IDC_V_PUNCTMODE = 1331, IDC_V_HOLDKEY = 1332, IDC_V_HOTWORD_BIAS = 1333,
     IDC_V_LEARN = 1334, IDC_V_LEARNKEY = 1335,
-    IDC_TOOLS = 1336, IDC_V_LIVE = 1337, IDC_V_CLEANUP = 1338,
+    IDC_TOOLS = 1336, IDC_V_LIVE = 1337, IDC_V_CLEANUP = 1338, IDC_V_CMD = 1339,
 
     // 高级页
     IDC_A_MAXCANDS = 1340, IDC_A_LAMBDA = 1341, IDC_A_DECODE = 1342, IDC_A_PATHS = 1343,
@@ -735,6 +735,14 @@ static bool ExportWordbook(HWND hwnd, const std::wstring& path, bool asZip) {
     } else {
         WriteFileUtf8(hw, L"# 每行：原文=>替换成\r\n", true);
     }
+    // v3.4 P2-3：纠错学习词库（人机共驾）一并纳入导出包
+    std::wstring lh = tmp + L"\\learned_hotwords.txt";
+    std::wstring lhSrc = AppDir() + L"\\learned_hotwords.txt";
+    if (GetFileAttributesW(lhSrc.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        CopyFileW(lhSrc.c_str(), lh.c_str(), FALSE);
+    } else {
+        WriteFileUtf8(lh, L"# 纠错学习词库（每行：原词=>正确词）\r\n", true);
+    }
     DeleteFileW(path.c_str());
     std::wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Compress-Archive -Path '" +
                        PsQuote(tmp) + L"\\*' -DestinationPath '" + PsQuote(path) + L"' -Force\"";
@@ -765,6 +773,7 @@ static void DoImport(HWND hwnd) {
     for (auto& c : lower) if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
     std::vector<DictEntry> entries;
     std::wstring tmp;
+    std::wstring learnedImport;
     if (lower.size() > 4 && lower.substr(lower.size() - 4) == L".zip") {
         tmp = TempDir(L"imp");
         std::wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath '" +
@@ -788,6 +797,12 @@ static void DoImport(HWND hwnd) {
                     files.push_back(tmp + L"\\" + fn);
             } while (FindNextFileW(hf, &fd));
             FindClose(hf);
+        }
+        // v3.4 P2-3：如果 zip 里带学习词库，先读出来，解压目录删掉后合并回数据目录
+        std::wstring learnedTmp = tmp + L"\\learned_hotwords.txt";
+        if (GetFileAttributesW(learnedTmp.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            std::wstring lw = ReadFileW(learnedTmp);
+            if (!lw.empty()) learnedImport = lw;
         }
         // 先读 .md（人读版），再读 .tsv（机器版）补全
         std::sort(files.begin(), files.end(), [](const std::wstring& a, const std::wstring& b) {
@@ -821,9 +836,32 @@ static void DoImport(HWND hwnd) {
     for (const auto& kv : uniq) merged.push_back(kv.second);
     int added = 0, updated = 0;
     MergeIntoUserDict(merged, &added, &updated);
+    // v3.4 P2-3：合并 zip 内携带的纠错学习词库（按行去重追加）
+    int learnedAdded = 0;
+    if (!learnedImport.empty() && learnedImport[0] == L'\uFEFF') learnedImport.erase(0, 1);
+    if (!learnedImport.empty()) {
+        std::wstring dst = AppDir() + L"\\learned_hotwords.txt";
+        std::wstring cur = GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES ? ReadFileW(dst) : L"";
+        if (!cur.empty() && cur[0] == L'\uFEFF') cur.erase(0, 1);
+        std::wstring curNorm = cur;
+        for (auto& ch : curNorm) if (ch == L'\r') ch = L'\n';
+        size_t pos = 0;
+        while (pos <= learnedImport.size()) {
+            size_t nl = learnedImport.find(L'\n', pos);
+            std::wstring line = Trim(nl == std::wstring::npos ? learnedImport.substr(pos) : learnedImport.substr(pos, nl - pos));
+            pos = (nl == std::wstring::npos) ? learnedImport.size() + 1 : nl + 1;
+            if (line.empty() || line[0] == L'#') continue;
+            if (curNorm.find(line) != std::wstring::npos) continue;
+            if (!cur.empty() && cur.back() != L'\n') cur += L"\r\n";
+            cur += line + L"\r\n";
+            curNorm += L"\n" + line;
+            ++learnedAdded;
+        }
+        if (learnedAdded > 0 || cur.empty()) WriteFileUtf8(dst, cur, true);
+    }
     RefreshWbInfo();
     wchar_t buf[256];
-    _snwprintf(buf, 255, L"导入完成：解析 %zu 条（新增 %d，更新 %d）。\n已写入 user_dict.tsv，输入法下一次按键热加载生效。", merged.size(), added, updated);
+    _snwprintf(buf, 255, L"导入完成：解析 %zu 条（新增 %d，更新 %d），学习词库 +%d。\n已写入 user_dict.tsv，输入法下一次按键热加载生效。", merged.size(), added, updated, learnedAdded);
     buf[255] = 0;
     if (g_wbStatus) SetText(g_wbStatus, buf);
 }
@@ -990,7 +1028,7 @@ static void BuildPages() {
     Lbl(L"· 词条格式：每行「词语<TAB>全拼<TAB>权重」，以 # 开头的行是注释；权重越大越靠前。\r\n"
         L"· 默认更新源：许愿输入法 GitHub 仓库的 dicts/hotwords_feed.txt（持续维护的网络热梗 / 年度流行语 / 常用新词表），也可以换成任意 HTTP(S) URL。\r\n"
         L"· 导入会把词条合并进 user_dict.tsv（同词同音只升权重），不会清掉你的自学习记录。\r\n"
-        L"· 导出的 zip 内含：词库.md（人可读、可分享） + user_dict.tsv（机器可读） + hotwords.txt（语音热词替换表）。",
+        L"· 导出的 zip 内含：词库.md（人可读、可分享） + user_dict.tsv（机器可读） + hotwords.txt（语音热词替换表） + learned_hotwords.txt（纠错学习词库）。",
         34, 374, 640, 120, 2);
 
     // ===== 页 3：语音 =====
@@ -1027,8 +1065,9 @@ static void BuildPages() {
     Edt(IDC_V_LEARNKEY, L"", 136, 244, 130, 24, 3);
     Lbl(L"选中改好的词按此热键，对比上次上屏自动提取新词", 278, 247, 360, 20, 3);
     Chk(L"拦截 Win+H：按 Win+H（或触摸键盘麦克风若发送 Win+H）时，直接打开许愿语音条", IDC_V_WINH, 38, 276, 620, 3);
-    Chk(L"流式上屏：点按说话时边说边出字，收尾自动对账修正", IDC_V_LIVE, 38, 306, 320, 3);
-    Chk(L"口语整理：本地去掉口头语/卡壳重复，支持「不对，改成…」", IDC_V_CLEANUP, 360, 306, 320, 3);
+    Chk(L"流式上屏（边说边出字）", IDC_V_LIVE, 38, 306, 190, 3);
+    Chk(L"口语整理（本地规则）", IDC_V_CLEANUP, 234, 306, 200, 3);
+    Chk(L"语音指令（换行/发送等）", IDC_V_CMD, 440, 306, 220, 3);
     LblR(L"语音模型目录", 34, 348, 96, 22, 3);
     Edt(IDC_V_MODELDIR, L"", 136, 344, 360, 24, 3);
     Btn(L"浏览…", IDC_V_BROWSE, 506, 342, 70, 28, 3);
@@ -1037,6 +1076,8 @@ static void BuildPages() {
         L"· 热词偏置：热词替换目标 + 纠错学习词库在识别前加权，自动切 modified_beam_search；重开语音条生效。\r\n"
         L"· 纠错学习：把语音上屏的词改对并选中，按「记住改词热键」写入 %APPDATA%\\XuyuanIME\\learned_hotwords.txt。\r\n"
         L"· 默认模型：sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30（本地离线流式中文识别，16k 单声道）。\r\n"
+        L"· 语音指令：整句说「换行 / 新段落 / 删除上句 / 发送」直接执行动作；只在整句终稿触发，避免误触发。\r\n"
+        L"· 录音后端：config.ini [general] audio_backend=auto|wasapi|wavein，wasapi_exclusive=1 可试独占；失败自动回退 waveIn。\r\n"
         L"· 录音设备索引 -1 = 系统默认麦克风；填 0/1/2… 指定设备（语音条日志列出可用设备）。",
         34, 384, 640, 170, 3);
 
@@ -1108,7 +1149,13 @@ static void BuildPages() {
         if (!cl.empty()) break;
     }
     if (cl.empty()) {
-        cl = L"# 更新记录\r\n\r\n## v3.3.0（2026-12-31）「会边说边出 · 会整理口语 · 会算数」\r\n"
+        cl = L"# 更新记录\r\n\r\n## v3.4.0（2026-12-31）「会听话 · 稳采集 · 更顺手」\r\n"
+             L"- 语音指令：整句说「换行 / 新段落 / 删除上句 / 发送」直接执行动作，默认开启可开关\r\n"
+             L"- 采集升级：优先 WASAPI（共享/可选独占），失败自动回退 waveIn；新增 audio_backend / wasapi_exclusive 配置\r\n"
+             L"- 词库导出：zip 新增 learned_hotwords.txt（纠错学习词库），导入也会自动合并\r\n"
+             L"- 热重载增强：paste_mode / append_space / voice_commands 等语音配置保存即生效\r\n"
+             L"- 小工具扩展：日期差（如 2026-12-31 - 2026-01-01= → 364 天 / 52 周 0 天）\r\n"
+             L"\r\n## v3.3.0（2026-12-31）「会边说边出 · 会整理口语 · 会算数」\r\n"
              L"- 语音流式上屏：点按说话时只提交跨帧稳定的前缀，收尾与最终文本对账，不一致自动退格修正\r\n"
              L"- 口语整理：本地规则去掉口头语、卡壳重复，识别「不对，改成…」，默认关闭，可随时还原原文\r\n"
              L"- 联想栏小工具：行内四则运算 / 百分比、长度重量温度数据时间单位换算、date= / time= / 星期、emoji 与标点拼音候选\r\n"
@@ -1271,6 +1318,7 @@ static void LoadIntoUi() {
     SendMessageW(GetDlgItem(g_hwnd, IDC_V_LEARN), BM_SETCHECK, ReadIniInt(vinc, L"general", L"learn_corrections", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(g_hwnd, IDC_V_LIVE), BM_SETCHECK, ReadIniInt(vinc, L"general", L"live_commit", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(g_hwnd, IDC_V_CLEANUP), BM_SETCHECK, ReadIniInt(vinc, L"general", L"spoken_cleanup", 0) ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(GetDlgItem(g_hwnd, IDC_V_CMD), BM_SETCHECK, ReadIniInt(vinc, L"general", L"voice_commands", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(g_hwnd, IDC_TOOLS), BM_SETCHECK, ReadIniInt(ini, L"general", L"tools", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(g_hwnd, IDC_V_SPACE), BM_SETCHECK, ReadIniInt(vinc, L"general", L"append_space", 0) ? BST_CHECKED : BST_UNCHECKED, 0);
     SetText(GetDlgItem(g_hwnd, IDC_V_SILENCE), ReadIniStr(vinc, L"general", L"endpoint_silence", L"0.8"));
@@ -1381,6 +1429,7 @@ static void SaveAll() {
     WriteIniInt(vinc, L"general", L"learn_corrections", IsChecked(GetDlgItem(g_hwnd, IDC_V_LEARN)) ? 1 : 0);
     WriteIniInt(vinc, L"general", L"live_commit", IsChecked(GetDlgItem(g_hwnd, IDC_V_LIVE)) ? 1 : 0);
     WriteIniInt(vinc, L"general", L"spoken_cleanup", IsChecked(GetDlgItem(g_hwnd, IDC_V_CLEANUP)) ? 1 : 0);
+    WriteIniInt(vinc, L"general", L"voice_commands", IsChecked(GetDlgItem(g_hwnd, IDC_V_CMD)) ? 1 : 0);
     WriteIniInt(vinc, L"general", L"tools", IsChecked(GetDlgItem(g_hwnd, IDC_TOOLS)) ? 1 : 0);
     WriteIniInt(vinc, L"asr", L"hotwords_bias", IsChecked(GetDlgItem(g_hwnd, IDC_V_HOTWORD_BIAS)) ? 1 : 0);
     {
