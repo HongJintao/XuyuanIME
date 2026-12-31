@@ -1,0 +1,62 @@
+name: sync-v3.4.0
+on:
+  push:
+    paths:
+      - '.github/workflows/sync-v3.4.0.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Download sync payload and release asset
+        run: |
+          set -euo pipefail
+          ok=0
+          for i in $(seq 1 12); do
+            if curl --http1.1 -fL --connect-timeout 30 --max-time 600 --retry 2 -o /tmp/sync.zip "https://aka.doubaocdn.com/s/BznRxsXuB2"; then ok=1; break; fi
+            echo "sync download attempt $i failed"; sleep 10
+          done
+          test "$ok" = "1"
+          ok=0
+          for i in $(seq 1 12); do
+            if curl --http1.1 -fL --connect-timeout 30 --max-time 600 --retry 2 -o /tmp/XuyuanIME-v3.4.0.zip "https://aka.doubaocdn.com/s/LjzzTS5U78"; then ok=1; break; fi
+            echo "release download attempt $i failed"; sleep 10
+          done
+          test "$ok" = "1"
+          echo "cd92ae7c4dcbd0232b997a29e79031103d7c6f5272efe56d5c56cf6c87207a45  /tmp/XuyuanIME-v3.4.0.zip" | sha256sum -c -
+          rm -rf /tmp/sync && mkdir -p /tmp/sync
+          unzip -o -q /tmp/sync.zip -d /tmp/sync
+          cp -a /tmp/sync/. .
+          rm -rf .github/workflows/sync-v3.4.0.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: sync v3.4.0 sources and docs" || echo "no changes"
+          git push origin HEAD:main
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git checkout main
+          git pull --rebase origin main || git reset --hard origin/main
+          if gh release view v3.4.0 >/dev/null 2>&1; then
+            gh release upload v3.4.0 /tmp/XuyuanIME-v3.4.0.zip --clobber
+          else
+            gh release create v3.4.0 /tmp/XuyuanIME-v3.4.0.zip \
+              --title "许愿输入法 v3.4.0「会听话 · 稳采集 · 更顺手」" \
+              --notes-file release-notes-v3.4.md
+          fi
+          echo "RELEASE_DONE v3.4.0"
