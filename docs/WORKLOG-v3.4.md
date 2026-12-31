@@ -30,4 +30,4 @@
    - WASAPI GUID 未实例化导致链接 undefined symbol，头文件加 `INITGUID`。
    - 学习词库导入写回时 BOM 可能导致重复，读写前统一剥离 `U+FEFF`。
 9. 验证：`test_voice_p2` 29/29、`test_voice_p1` 57/57、`test_voice_core` 48/48、引擎自检 pass=71 fail=0；`bash scripts/build_ime.sh` 与 `bash src/voiceime/build.sh` 通过（产物大小见 PROGRESS-v3.4.md）。
-10. 打包推送：待组装 `stage/XuyuanIME-v3.4.0`、上传同步包与 release 包、触发 workflow 更新 main 并发布 Release v3.4.0，随后补记 commit/附件 SHA256。
+10. 打包推送：组装 `stage/XuyuanIME-v3.4.0`（207 MB）并压缩为 `XuyuanIME-v3.4.0.zip`（147,355,090 B，SHA256 `cd92ae7c4dcbd0232b997a29e79031103d7c6f5272efe56d5c56cf6c87207a45`）；同步包 `sync-v3.4.0.zip`（231,005 B）推送 main（同步提交 `87f01302`），Release v3.4.0 创建成功且附件 SHA256 校验一致，临时 workflow 清理提交 `ae40f3e9`。首次临时 workflow 大附件下载久未完成，拆分「先同步再大文件多连接下载」的 workflow 后成功（下载步骤 4m18s）；旧运行会因非快进推送失败，不影响仓库与 Release。
