@@ -7,6 +7,8 @@ namespace xuyuan {
 
 static void (*g_clickHandler)(int) = nullptr;
 static void (*g_wheelHandler)(int) = nullptr;
+static void (*g_dismissHandler)() = nullptr;
+static const UINT_PTR kDismissTimer = 0x51D1;
 static int g_pageSize = 5;
 static CandidateStyle g_style;   // v3.0：DIY 外观（含字号，默认 20）
 static bool g_kbVisible = false;
@@ -14,6 +16,7 @@ static RECT g_kbRect{};
 
 void CandidateWindow::SetClickHandler(void (*fn)(int)) { g_clickHandler = fn; }
 void CandidateWindow::SetWheelHandler(void (*fn)(int)) { g_wheelHandler = fn; }
+void CandidateWindow::SetDismissHandler(void (*fn)()) { g_dismissHandler = fn; }
 void CandidateWindow::SetPageSize(int n) { if (n >= 3 && n <= 9) g_pageSize = n; }
 void CandidateWindow::SetFontSize(int px) { if (px >= 12 && px <= 40) g_style.fontSize = px; }
 void CandidateWindow::SetStyle(const CandidateStyle& s) {
@@ -84,7 +87,7 @@ static HFONT MakeFont(int px, const wchar_t* face) {
 }
 
 void CandidateWindow::Show(const std::vector<std::wstring>& items, int page, int pageCount,
-                           bool hasPrev, bool hasNext, POINT anchor, HWND owner) {
+                           bool hasPrev, bool hasNext, POINT anchor, HWND owner, bool autoDismiss) {
     HINSTANCE hInst = (HINSTANCE)(intptr_t)GetWindowLongPtrW(GetDesktopWindow(), GWLP_HINSTANCE);
     extern HINSTANCE g_imeModule;
     hInst = g_imeModule ? g_imeModule : hInst;
@@ -104,6 +107,17 @@ void CandidateWindow::Show(const std::vector<std::wstring>& items, int page, int
         owner_ = owner;
     }
     UpdateDpi();
+
+    // v3.1：联想候选框（autoDismiss）开启 60ms 轮询，点到外部/前台切走即收起
+    autoDismiss_ = autoDismiss;
+    if (autoDismiss_) {
+        downMask_ = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : 0) |
+                    ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) ? 2 : 0) |
+                    ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) ? 4 : 0);
+        SetTimer(hwnd_, kDismissTimer, 60, nullptr);
+    } else {
+        KillTimer(hwnd_, kDismissTimer);
+    }
 
     items_ = items;
     page_ = page; pageCount_ = pageCount; hasPrev_ = hasPrev; hasNext_ = hasNext;
@@ -195,6 +209,8 @@ void CandidateWindow::Show(const std::vector<std::wstring>& items, int page, int
 
 void CandidateWindow::Hide() {
     if (!hwnd_) return;
+    autoDismiss_ = false;
+    KillTimer(hwnd_, kDismissTimer);
     bool was = IsWindowVisible(hwnd_) != FALSE;
     ShowWindow(hwnd_, SW_HIDE);
     if (was) NotifyWinEvent(EVENT_OBJECT_IME_HIDE, hwnd_, OBJID_CLIENT, CHILDID_SELF);
@@ -203,7 +219,40 @@ void CandidateWindow::Hide() {
 bool CandidateWindow::IsVisible() const { return hwnd_ && IsWindowVisible(hwnd_); }
 
 void CandidateWindow::Destroy() {
-    if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; owner_ = nullptr; }
+    if (hwnd_) { KillTimer(hwnd_, kDismissTimer); autoDismiss_ = false; DestroyWindow(hwnd_); hwnd_ = nullptr; owner_ = nullptr; }
+}
+
+// v3.1：autoDismiss 轮询——① 前台窗口不再是 owner 所在顶层窗口（点了别的应用/程序）② 鼠标左右中键在窗口外按下
+void CandidateWindow::CheckDismiss() {
+    if (!autoDismiss_ || !hwnd_ || !IsWindowVisible(hwnd_)) return;
+    HWND fg = GetForegroundWindow();
+    HWND root = owner_ ? GetAncestor(owner_, GA_ROOT) : nullptr;
+    // v3.1：owner 已销毁/不可见（宿主窗口关闭/最小化/切桌面）也必须收起
+    bool ownerGone = (root && (!IsWindow(root) || !IsWindowVisible(root)));
+    if (ownerGone || (fg && fg != hwnd_ && fg != owner_ && fg != root)) {
+        autoDismiss_ = false;
+        KillTimer(hwnd_, kDismissTimer);
+        Hide();
+        if (g_dismissHandler) g_dismissHandler();
+        return;
+    }
+    int mask = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1 : 0) |
+               ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) ? 2 : 0) |
+               ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) ? 4 : 0);
+    int pressed = mask & ~downMask_;
+    downMask_ = mask;
+    if (pressed) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        RECT rc{};
+        GetWindowRect(hwnd_, &rc);
+        if (!PtInRect(&rc, pt)) {
+            autoDismiss_ = false;
+            KillTimer(hwnd_, kDismissTimer);
+            Hide();
+            if (g_dismissHandler) g_dismissHandler();
+        }
+    }
 }
 
 int CandidateWindow::HitTest(int x, int y) const {
@@ -308,6 +357,9 @@ LRESULT CALLBACK CandidateWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         return 1;
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
+    case WM_TIMER:
+        if (self && wParam == kDismissTimer) { self->CheckDismiss(); return 0; }
+        break;
     case WM_DPICHANGED:
         if (self) { self->dpi_ = HIWORD(wParam); InvalidateRect(hwnd, nullptr, TRUE); }
         return 0;

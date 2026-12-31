@@ -37,6 +37,9 @@
 #include <algorithm>
 
 #include "sherpa-onnx/c-api/c-api.h"
+#include "../ime/ime_active.h"   // v3.1：与输入法 DLL 共享的激活登记（状态栏跟随输入法显隐）
+#include "punct_engine.h"          // v3.2：语音标点判定引擎（纯逻辑）
+#include "learn_core.h"            // v3.2：人机共驾——纠错选词提取 / 热词偏置编码
 
 // ---------------------------------------------------------------- constants
 static const wchar_t* kWndClass  = L"XuyuanIME_FloatingBar";
@@ -45,12 +48,13 @@ static const wchar_t* kAppTitle  = L"许愿输入法 · 语音输入";
 static const UINT WM_APP_UPDATE = WM_APP + 1;
 static const UINT WM_APP_SHOW   = WM_APP + 2;
 static const UINT WM_APP_WINH   = WM_APP + 3;
+static const UINT WM_APP_HOLD_REPLAY = WM_APP + 4;   // v3.2：按住说话被取消后补发按下的键
 static const UINT WM_TRAYICON   = WM_APP + 20;
 
 enum BarState { ST_IDLE = 0, ST_POINT = 1, ST_CONT = 2, ST_BUSY = 3 };
 enum BarCmd   { CMD_POINT_START = 1, CMD_POINT_STOP = 2, CMD_CONT_START = 3, CMD_CONT_STOP = 4 };
-enum HotkeyId { HK_POINT = 1, HK_CONT = 2 };
-enum TimerId  { TIMER_TOPMOST = 2 };
+enum HotkeyId { HK_POINT = 1, HK_CONT = 2, HK_LEARN = 3 };
+enum TimerId  { TIMER_TOPMOST = 2, TIMER_UI = 3, TIMER_SB = 4, TIMER_HOLD_START = 5 };
 
 // ---------------------------------------------------------------- globals
 static HINSTANCE g_inst = nullptr;
@@ -67,6 +71,8 @@ static std::wstring g_hotwordsPath;
 static float g_scale = 1.0f;
 static HFONT g_font = nullptr;
 static HFONT g_fontBold = nullptr;
+static long long g_cfgStamp = 0;            // config.ini 最近修改时间（热重载外观用）
+static xuyuan::ImeActiveShm* g_actShm = nullptr;   // 输入法激活登记共享内存
 
 static std::atomic<int>   g_state{ST_IDLE};
 static std::atomic<bool>  g_modelReady{false};
@@ -75,6 +81,8 @@ static std::atomic<bool>  g_quit{false};
 static std::mutex    g_uiMu;
 static std::wstring  g_partial;      // 当前未上屏的识别文本（预览）
 static std::wstring  g_errorText;    // 状态栏错误信息
+static std::wstring  g_toast;        // v3.2：短暂状态提示（已记住 XXX 等）
+static ULONGLONG     g_toastUntil = 0;
 
 // config
 static std::wstring g_hotkeyPointStr = L"Ctrl+Alt+S";
@@ -85,9 +93,23 @@ static int  g_threads = 2;
 static int  g_inputDevice = -1;   // waveIn 设备索引；-1 = WAVE_MAPPER（系统默认录音设备）
 static bool g_clipboardMode = false;
 static bool g_appendSpace = false;
-static bool g_autoPunct = true;          // 句末无标点时自动补「。」
+static xuyuan::PunctMode g_punctMode = xuyuan::PunctMode::Full;   // v3.2：标点风格（兼容旧 auto_punct）
 static float g_endpointSilence = 0.8f;   // 持续监听：静音多少秒后自动断句
 static bool g_interceptWinH = false;     // 1 = 拦截 Win+H 打开许愿语音条
+
+// v3.2 P0-2：按住说话（松手结束）
+static std::wstring g_holdHotkeyRaw = L"RAlt";
+static UINT g_holdVk = VK_RMENU;
+
+// v3.2 P0-3：人机共驾（热词偏置 + 纠错学习）
+static std::wstring g_learnedPath;                      // %APPDATA%\XuyuanIME\learned_hotwords.txt
+static std::wstring g_hotkeyLearnStr = L"Ctrl+Alt+L";
+static UINT g_hotkeyLearnMod = MOD_CONTROL | MOD_ALT, g_hotkeyLearnVk = 'L';
+static bool g_learnEnabled = true;
+static bool g_hotwordsBias = true;
+static float g_hotwordsScore = 1.5f;
+static std::string g_hotwordsBufUtf8;                   // 持久化：sherpa recognizer 持有指针
+static std::wstring g_lastEmitted;                      // 最近一次语音上屏文本（纠错 diff 用）
 
 // [asr] 语音模型参数（高级接口：可换模型 / 解码方式 / provider / 线程）
 static std::wstring g_modelDirRel = L"models\\sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30";
@@ -132,22 +154,74 @@ static const SherpaOnnxOnlineStream*     g_stream = nullptr;
 static bool  g_dragging = false;
 static POINT g_dragOffset = {0, 0};
 
-// Win+H 拦截（WH_KEYBOARD_LL，仅当 config [general] intercept_win_h=1 时安装）
+// 低级键盘钩子：Win+H 拦截（可选） + 按住说话（v3.2，可配置单键/可关闭）
 static HHOOK g_kbHook = nullptr;
 static bool  g_swallowedWinH = false;
+static bool  g_holdDown = false;     // 目标键当前按下（已吞掉 down 事件）
+static bool  g_holdActive = false;   // 已进入录音（长按超过 140ms）
+static bool  g_holdCanceled = false; // 按下期间碰了其他键 → 取消长按手势
+static bool  g_holdReplayDown = false; // 取消后已排队补发一次按键 down（钩子放行这次注入）
+static bool  g_holdForwardUp = false;  // 已补发过 down，物理抬起要放行（避免键卡住）
+
+static void PostCmd(int c);          // 定义在后（WorkerThread 之前）
 
 static LRESULT CALLBACK LowLevelKbProc(int nCode, WPARAM wp, LPARAM lp) {
-    if (nCode == HC_ACTION && g_interceptWinH) {
+    if (nCode == HC_ACTION) {
         const KBDLLHOOKSTRUCT* k = (const KBDLLHOOKSTRUCT*)lp;
-        {
+        bool downEv = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+        bool upEv = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
+        // ---- v3.2 按住说话：吞掉目标键 down/up，按住 ≥140ms 才开始录音，期间按了别的键则取消 ----
+        if (g_holdVk) {
+            if (k->vkCode == g_holdVk) {
+                if (downEv) {
+                    if (g_holdReplayDown) { g_holdReplayDown = false; return CallNextHookEx(nullptr, nCode, wp, lp); }
+                    if (!g_holdDown) {
+                        g_holdDown = true;
+                        g_holdActive = false;
+                        g_holdCanceled = false;
+                        if (g_hwnd) SetTimer(g_hwnd, TIMER_HOLD_START, 140, nullptr);
+                    }
+                    return 1;   // 吃掉按下与自动重复，防止激活窗口菜单
+                }
+                if (upEv) {
+                    if (g_holdForwardUp) {
+                        g_holdForwardUp = false;
+                        g_holdDown = false;
+                        g_holdCanceled = false;
+                        return CallNextHookEx(nullptr, nCode, wp, lp);
+                    }
+                    if (g_holdDown) {
+                        g_holdDown = false;
+                        if (g_hwnd) KillTimer(g_hwnd, TIMER_HOLD_START);
+                        if (g_holdActive) {
+                            g_holdActive = false;
+                            PostCmd(CMD_POINT_STOP);
+                            if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+                        }
+                        g_holdCanceled = false;
+                    }
+                    return 1;
+                }
+            } else if (g_holdDown && downEv && !g_holdActive) {
+                // 例如按住 RAlt 期间又按 Tab/F4：取消长按手势，并把被吞掉的 RAlt 按下补发给系统
+                g_holdCanceled = true;
+                g_holdDown = false;
+                if (g_hwnd) {
+                    KillTimer(g_hwnd, TIMER_HOLD_START);
+                    PostMessageW(g_hwnd, WM_APP_HOLD_REPLAY, 0, 0);
+                }
+            }
+        }
+        // ---- Win+H 拦截（仅当 config [general] intercept_win_h=1）----
+        if (g_interceptWinH) {
             bool winDown = (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
-            if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
+            if (downEv) {
                 if (k->vkCode == 'H' && winDown) {
                     g_swallowedWinH = true;
                     if (g_hwnd) PostMessageW(g_hwnd, WM_APP_WINH, 0, 0);
                     return 1;   // 吃掉 Win+H，不让系统语音键入接管
                 }
-            } else if (wp == WM_KEYUP || wp == WM_SYSKEYUP) {
+            } else if (upEv) {
                 if (g_swallowedWinH && (k->vkCode == 'H' || k->vkCode == VK_LWIN || k->vkCode == VK_RWIN)) {
                     if (k->vkCode == VK_LWIN || k->vkCode == VK_RWIN) g_swallowedWinH = false;
                     return 1;   // 吃掉配对的 H 抬起 / Win 抬起，避免开始菜单被激活
@@ -246,7 +320,11 @@ static void EnsureDefaultConfig() {
     IniWriteInt(L"general", L"threads", 2);
     IniWriteStr(L"general", L"paste_mode", L"sendinput");   // sendinput | clipboard
     IniWriteInt(L"general", L"append_space", 0);
-    IniWriteInt(L"general", L"auto_punct", 1);             // 1 = 句末没标点时自动补「。」；0 = 关闭
+    IniWriteInt(L"general", L"auto_punct", 1);             // 旧字段（兼容旧版）：1 = 自动标点；0 = 关闭
+    IniWriteStr(L"general", L"punct_mode", L"full");       // v3.2：full / sentence / space / off
+    IniWriteStr(L"general", L"hold_hotkey", L"RAlt");     // v3.2：按住说话（默认右 Alt；留空/off 关闭）
+    IniWriteStr(L"general", L"learn_hotkey", L"Ctrl+Alt+L"); // v3.2：选中改好的词后按它记住
+    IniWriteInt(L"general", L"learn_corrections", 1);     // v3.2：纠错学习回流（0 关闭）
     IniWriteStr(L"general", L"endpoint_silence", L"0.8"); // 持续监听：静音多少秒后自动断句
     IniWriteInt(L"general", L"input_device", -1);        // -1 = 系统默认录音设备；启动日志会列出可用索引
     IniWriteInt(L"general", L"intercept_win_h", 0);      // 1 = 拦截 Win+H 打开许愿语音条
@@ -259,6 +337,8 @@ static void EnsureDefaultConfig() {
     IniWriteInt(L"asr", L"max_active_paths", 4);
     IniWriteStr(L"asr", L"provider", L"cpu");
     IniWriteStr(L"asr", L"rule3_min_utterance_length", L"15.0");
+    IniWriteInt(L"asr", L"hotwords_bias", 1);             // v3.2：识别前热词偏置（自动用 modified_beam_search）
+    IniWriteStr(L"asr", L"hotwords_score", L"1.5");       // v3.2：每个热词 token 的加权分
     IniWriteStr(L"ui", L"bar_font", L"Microsoft YaHei UI");
     IniWriteInt(L"ui", L"bar_font_size", 15);
     IniWriteInt(L"ui", L"bar_radius", 14);
@@ -319,6 +399,45 @@ static bool ParseHotkey(const std::wstring& spec, UINT& mods, UINT& vk) {
         start = pos + 1;
     }
     return vk != 0;
+}
+
+// v3.2：从 config.ini 读行为开关（启动时 + 热重载共用；热键/热词偏置仍需重启）
+static void LoadBehaviorFromIni() {
+    std::wstring pm = IniStr(L"general", L"punct_mode", L"");
+    bool legacyAuto = IniInt(L"general", L"auto_punct", 1) != 0;
+    g_punctMode = xuyuan::ParsePunctMode(pm, legacyAuto);
+    g_learnEnabled = IniInt(L"general", L"learn_corrections", 1) != 0;
+}
+
+// v3.2：按住说话热键（单键，允许 RAlt/LAlt/RCtrl/LCtrl/RShift/LShift/Space/F1-F24 等；留空/off 关闭）
+static UINT ParseHoldVk(const std::wstring& raw) {
+    std::wstring s;
+    for (wchar_t c : raw) {
+        if (c == L' ' || c == L'\t' || c == L'\r' || c == L'\n') continue;
+        s.push_back((wchar_t)towupper(c));
+    }
+    if (s.empty() || s == L"OFF" || s == L"NONE" || s == L"0") return 0;
+    if (s == L"RALT" || s == L"RMENU" || s == L"RIGHTALT") return VK_RMENU;
+    if (s == L"LALT" || s == L"LMENU" || s == L"LEFTALT" || s == L"ALT") return VK_LMENU;
+    if (s == L"RCTRL" || s == L"RCONTROL") return VK_RCONTROL;
+    if (s == L"LCTRL" || s == L"LCONTROL" || s == L"CTRL" || s == L"CONTROL") return VK_LCONTROL;
+    if (s == L"RSHIFT") return VK_RSHIFT;
+    if (s == L"LSHIFT" || s == L"SHIFT") return VK_LSHIFT;
+    if (s == L"SPACE") return VK_SPACE;
+    if (s == L"CAPSLOCK" || s == L"CAPS") return VK_CAPITAL;
+    if (s == L"INSERT" || s == L"INS") return VK_INSERT;
+    if (s == L"DELETE" || s == L"DEL") return VK_DELETE;
+    if (s == L"HOME") return VK_HOME;
+    if (s == L"END") return VK_END;
+    if (s == L"PAGEUP" || s == L"PGUP") return VK_PRIOR;
+    if (s == L"PAGEDOWN" || s == L"PGDN") return VK_NEXT;
+    if (s.size() >= 2 && s[0] == L'F') {
+        int n = _wtoi(s.c_str() + 1);
+        if (n >= 1 && n <= 24) return VK_F1 + (UINT)(n - 1);
+    }
+    if (s.size() == 1 && ((s[0] >= L'A' && s[0] <= L'Z') || (s[0] >= L'0' && s[0] <= L'9')))
+        return (UINT)s[0];
+    return 0;
 }
 
 // ---------------------------------------------------------------- recorder thread
@@ -485,6 +604,76 @@ static uint64_t HotwordsFileStamp() {
     return t ^ (sz + 0x9E3779B97F4A7C15ULL);
 }
 
+// v3.2：读取 UTF-8 文本文件（自动去 BOM；失败返回空）
+static std::wstring ReadUtf8FileWide(const std::wstring& path, DWORD maxBytes = 1024 * 1024) {
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return L"";
+    DWORD sz = GetFileSize(hf, nullptr);
+    if (sz == INVALID_FILE_SIZE || sz > maxBytes) { CloseHandle(hf); return L""; }
+    std::string data(sz, '\0');
+    DWORD got = 0;
+    ReadFile(hf, data.data(), sz, &got, nullptr);
+    CloseHandle(hf);
+    data.resize(got);
+    if (data.size() >= 3 && (unsigned char)data[0] == 0xEF && (unsigned char)data[1] == 0xBB &&
+        (unsigned char)data[2] == 0xBF) data.erase(0, 3);
+    return Utf8ToWide(data.data(), (int)data.size());
+}
+
+// v3.2：纠错学习词库路径（放在用户数据目录，不污染程序目录）
+static std::wstring LearnedHotwordsPath() {
+    wchar_t ad[MAX_PATH] = {0};
+    GetEnvironmentVariableW(L"APPDATA", ad, MAX_PATH);
+    std::wstring dir = std::wstring(ad) + L"\\XuyuanIME";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\learned_hotwords.txt";
+}
+
+// v3.2：读 tokens.txt 建立裸 token 词表（▁字 同时收「字」，用于判断热词能否被模型编码）
+static void LoadTokensVocab(const std::wstring& path, std::unordered_set<std::wstring>& vocab) {
+    std::wstring text = ReadUtf8FileWide(path, 4 * 1024 * 1024);
+    if (text.empty()) return;
+    for (const auto& line0 : xuyuan::SplitLearnLines(text)) {
+        std::wstring line = xuyuan::TrimLearnWs(line0);
+        if (line.empty()) continue;
+        size_t sp = line.find(L' ');
+        std::wstring tok = (sp == std::wstring::npos) ? line : line.substr(0, sp);
+        if (tok.empty() || tok.size() > 8) continue;
+        vocab.insert(tok);
+        if (tok.size() > 1 && tok[0] == L'\u2581') vocab.insert(tok.substr(1));
+    }
+}
+
+// v3.2：构建识别前热词偏置文本（hotwords.txt 的替换目标 + learned_hotwords.txt），持久化在 g_hotwordsBufUtf8
+static void BuildHotwordsBiasBuf() {
+    g_hotwordsBufUtf8.clear();
+    if (!g_hotwordsBias) {
+        Log(L"hotwords bias disabled");
+        return;
+    }
+    std::wstring hotText = ReadUtf8FileWide(g_hotwordsPath);
+    std::wstring learnedText = ReadUtf8FileWide(g_learnedPath);
+    auto terms = xuyuan::CollectHotwordTargets(hotText, learnedText);
+    if (terms.empty()) {
+        Log(L"hotwords bias: no terms (hotwords.txt + learned_hotwords.txt)");
+        return;
+    }
+    std::unordered_set<std::wstring> vocab;
+    LoadTokensVocab(ModelDirFull() + L"\\" + g_tokName, vocab);
+    if (vocab.empty()) {
+        Log(L"hotwords bias: tokens vocab empty (check asr.tokens)");
+        return;
+    }
+    int skipped = 0;
+    std::wstring wide = xuyuan::BuildHotwordsWide(terms, vocab, &skipped);
+    int encoded = 0;
+    for (wchar_t c : wide) if (c == L'\n') ++encoded;
+    g_hotwordsBufUtf8 = WideToUtf8(wide);
+    Log(L"hotwords bias: terms=%d encoded=%d skipped=%d bytes=%d",
+        (int)terms.size(), encoded, skipped, (int)g_hotwordsBufUtf8.size());
+}
+
 static void ReloadHotwords() {
     g_hwPairs.clear();
     HANDLE hf = CreateFileW(g_hotwordsPath.c_str(), GENERIC_READ,
@@ -629,9 +818,16 @@ static void EmitText(std::wstring text) {
     TrimInPlace(text);
     if (text.empty()) return;
     text = ApplyHotwords(text);
-    if (g_autoPunct && !EndsWithSentencePunct(text)) text += L'。';
-    if (g_appendSpace) text += L' ';
+    // v3.2：标点判定引擎（完整/仅句末/空格/关闭 四档）替代原来的「句末补。」逻辑
+    text = xuyuan::ApplyPunctuationByMode(text, g_punctMode);
+    if (g_appendSpace && !text.empty() && text.back() != L' ') text += L' ';
     Log(L"EMIT: %s", text.c_str());
+    {
+        std::lock_guard<std::mutex> l(g_uiMu);
+        g_lastEmitted = text;
+        while (!g_lastEmitted.empty() && (g_lastEmitted.back() == L' ' || g_lastEmitted.back() == L'\t'))
+            g_lastEmitted.pop_back();
+    }
     if (g_clipboardMode) {
         SendViaClipboard(text);
     } else {
@@ -696,6 +892,15 @@ static bool InitRecognizer() {
     std::string tok = WideToUtf8(wtok);
     std::string dm = WideToUtf8(g_decodingMethod);
     std::string pv = WideToUtf8(g_provider);
+    // v3.2：识别前热词偏置（sherpa-onnx 在线热词需要 modified_beam_search）
+    BuildHotwordsBiasBuf();
+    bool biasActive = !g_hotwordsBufUtf8.empty();
+    if (biasActive) {
+        if (dm != "modified_beam_search") {
+            Log(L"hotwords bias: decoding_method %s -> modified_beam_search", g_decodingMethod.c_str());
+            dm = "modified_beam_search";
+        }
+    }
 
     SherpaOnnxOnlineRecognizerConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -714,8 +919,14 @@ static bool InitRecognizer() {
     cfg.rule1_min_trailing_silence = g_endpointSilence;
     cfg.rule2_min_trailing_silence = g_endpointSilence + 0.2f;
     cfg.rule3_min_utterance_length = g_rule3;
-    Log(L"ASR init dir=%s decode=%s paths=%d provider=%s threads=%d rule3=%.1f",
-        dir.c_str(), g_decodingMethod.c_str(), g_maxActivePaths, g_provider.c_str(), g_threads, (double)g_rule3);
+    if (biasActive) {
+        cfg.hotwords_buf = g_hotwordsBufUtf8.c_str();
+        cfg.hotwords_buf_size = (int32_t)g_hotwordsBufUtf8.size();
+        cfg.hotwords_score = g_hotwordsScore;
+    }
+    Log(L"ASR init dir=%s decode=%s paths=%d provider=%s threads=%d rule3=%.1f bias=%d score=%.2f",
+        dir.c_str(), std::wstring(dm.begin(), dm.end()).c_str(), g_maxActivePaths, g_provider.c_str(), g_threads,
+        (double)g_rule3, (int)biasActive, (double)g_hotwordsScore);
 
     g_recognizer = SherpaOnnxCreateOnlineRecognizer(&cfg);
     if (!g_recognizer) {
@@ -864,12 +1075,28 @@ static void ToggleCont() {
     else if (st == ST_IDLE || st == ST_POINT) PostCmd(CMD_CONT_START);
 }
 
+// v3.2：语音条短暂提示（4 秒后自动回到待机文案）
+static void ShowToast(const std::wstring& msg, ULONGLONG ms = 4200) {
+    {
+        std::lock_guard<std::mutex> l(g_uiMu);
+        g_toast = msg;
+        g_toastUntil = GetTickCount64() + ms;
+    }
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+    Log(L"TOAST: %s", msg.c_str());
+}
+
 static std::wstring GetStatusText() {
     std::lock_guard<std::mutex> l(g_uiMu);
     if (!g_errorText.empty()) return g_errorText;
     if (!g_modelReady.load()) return L"正在加载语音模型…";
     int st = g_state.load();
+    if (st == ST_IDLE && !g_toast.empty() && GetTickCount64() < g_toastUntil) return g_toast;
     if (st == ST_POINT) {
+        if (g_holdActive) {
+            if (!g_partial.empty()) return g_partial + L" · 松开结束";
+            return L"正在听… 松开结束";
+        }
         if (!g_partial.empty()) return L"正在听… " + g_partial;
         return L"正在听… 再按一次结束";
     }
@@ -1020,6 +1247,7 @@ static void ShowTrayMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING, 1, L"显示语音条");
     AppendMenuW(menu, MF_STRING, 11, L"显示/隐藏状态栏");
     AppendMenuW(menu, MF_STRING, 10, L"打开设置…");
+    AppendMenuW(menu, MF_STRING, 12, L"记住选中的改词（先选中改好的词）");
     AppendMenuW(menu, MF_STRING, 2, L"打开数据文件夹");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 3, L"退出许愿输入法");
@@ -1029,6 +1257,116 @@ static void ShowTrayMenu(HWND hwnd) {
     TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, nullptr);
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+}
+
+// ---------------------------------------------------------------- v3.2 人机共驾：记住选中的改词
+static bool ClipboardGetTextW(std::wstring& out) {
+    out.clear();
+    for (int i = 0; i < 6; ++i) {
+        if (!OpenClipboard(g_hwnd)) { Sleep(10); continue; }
+        bool ok = false;
+        if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+            HANDLE h = GetClipboardData(CF_UNICODETEXT);
+            if (h) {
+                const wchar_t* p = (const wchar_t*)GlobalLock(h);
+                if (p) { out = p; ok = true; GlobalUnlock(h); }
+            }
+        }
+        CloseClipboard();
+        return ok;
+    }
+    return false;
+}
+
+static bool ClipboardSetTextW(const std::wstring& s) {
+    for (int i = 0; i < 6; ++i) {
+        if (!OpenClipboard(g_hwnd)) { Sleep(10); continue; }
+        EmptyClipboard();
+        size_t bytes = (s.size() + 1) * sizeof(wchar_t);
+        HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        bool ok = false;
+        if (h) {
+            void* p = GlobalLock(h);
+            if (p) {
+                memcpy(p, s.c_str(), bytes);
+                GlobalUnlock(h);
+                if (SetClipboardData(CF_UNICODETEXT, h)) ok = true;
+                else GlobalFree(h);
+            } else GlobalFree(h);
+        }
+        CloseClipboard();
+        return ok;
+    }
+    return false;
+}
+
+// 用户在任意程序里把语音上屏的词改对后，选中改好的词 → 按 Ctrl+Alt+L（或托盘菜单）
+// 程序复制选区，与上次上屏文本对比提取新词，写入 %APPDATA%\XuyuanIME\learned_hotwords.txt
+static void LearnFromSelection() {
+    if (!g_learnEnabled) {
+        ShowToast(L"纠错学习已关闭（config.ini learn_corrections=0）");
+        return;
+    }
+    std::wstring backup;
+    bool hadText = ClipboardGetTextW(backup);
+    DWORD seq = GetClipboardSequenceNumber();
+    INPUT in[4];
+    memset(in, 0, sizeof(in));
+    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_CONTROL;
+    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = 'C';
+    in[2].type = INPUT_KEYBOARD; in[2].ki.wVk = 'C'; in[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    in[3].type = INPUT_KEYBOARD; in[3].ki.wVk = VK_CONTROL; in[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(4, in, sizeof(INPUT));
+    bool changed = false;
+    for (int i = 0; i < 20; ++i) {
+        if (GetClipboardSequenceNumber() != seq) { changed = true; break; }
+        Sleep(15);
+    }
+    std::wstring sel;
+    bool got = changed && ClipboardGetTextW(sel);
+    // 恢复原剪贴板文本（若原本不是文本则清空我们刚复制的内容）
+    if (hadText) ClipboardSetTextW(backup);
+    else if (changed && OpenClipboard(g_hwnd)) { EmptyClipboard(); CloseClipboard(); }
+    TrimInPlace(sel);
+    if (!got || sel.empty()) {
+        ShowToast(L"没读到选区：先选中改好的词，再按 " + g_hotkeyLearnStr);
+        Log(L"learn: no selection changed=%d got=%d", (int)changed, (int)got);
+        return;
+    }
+    std::wstring lastEmitted;
+    {
+        std::lock_guard<std::mutex> l(g_uiMu);
+        lastEmitted = g_lastEmitted;
+    }
+    std::wstring term = xuyuan::ExtractLearnedTerm(lastEmitted, sel);
+    if (term.empty()) {
+        ShowToast(lastEmitted.empty() ? L"还没有语音上屏记录，先说一句再改词"
+                                      : L"没发现新词：选中改好的那个词再试");
+        Log(L"learn: no new term sel_len=%d last_len=%d", (int)sel.size(), (int)lastEmitted.size());
+        return;
+    }
+    std::wstring existing = ReadUtf8FileWide(g_learnedPath);
+    bool exists = false;
+    for (const auto& line0 : xuyuan::SplitLearnLines(existing)) {
+        if (xuyuan::TrimLearnWs(line0) == term) { exists = true; break; }
+    }
+    if (!exists) {
+        HANDLE hf = CreateFileW(g_learnedPath.c_str(), FILE_APPEND_DATA,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD wr = 0;
+            if (existing.empty()) {
+                const char* hdr = "# XuyuanIME 纠错学习词库（每行一个词，UTF-8）\r\n";
+                WriteFile(hf, hdr, (DWORD)strlen(hdr), &wr, nullptr);
+            }
+            std::string u = WideToUtf8(term) + "\r\n";
+            WriteFile(hf, u.data(), (DWORD)u.size(), &wr, nullptr);
+            CloseHandle(hf);
+        }
+    }
+    Log(L"learn: term=%s exists=%d sel_len=%d last_len=%d", term.c_str(), (int)exists, (int)sel.size(), (int)lastEmitted.size());
+    if (exists) ShowToast(L"词库里已有：" + term);
+    else ShowToast(L"已记住：" + term + L"（重启语音条后参与识别前偏置）");
 }
 
 // ---------------------------------------------------------------- 状态栏（输入法界面）
@@ -1058,6 +1396,7 @@ static std::wstring AppSettingsIni() {
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir + L"\\settings.ini";
 }
+static void SbTickVisibility(HWND hwnd);   // v3.1（定义在 CreateStatusBar 前）
 static void SbLoadState() {
     std::wstring p = AppSettingsIni();
     g_sbChinese = GetPrivateProfileIntW(L"general", L"chinese", 1, p.c_str()) != 0;
@@ -1158,6 +1497,7 @@ static LRESULT CALLBACK SbWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 bool a = g_sbChinese, b = g_sbPunct;
                 SbLoadState();
                 if (a != g_sbChinese || b != g_sbPunct) InvalidateRect(hwnd, nullptr, FALSE);
+                SbTickVisibility(hwnd);   // v3.1：只有许愿输入法被选中时才显示状态栏
             }
             return 0;
         case WM_LBUTTONDOWN: {
@@ -1233,9 +1573,9 @@ static LRESULT CALLBACK SbWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ShowWindow(hwnd, SW_HIDE);
             } else if (id == SB_M_ABOUT) {
                 MessageBoxW(hwnd,
-                            L"许愿输入法 XuyuanIME  v3.0.0\n"
+                            L"许愿输入法 XuyuanIME  v3.2.0\n"
                             L"全自研 · 纯本地离线的 Windows 拼音 + 语音输入法\n\n"
-                            L"开源仓库：https://github.com/HongJintao/VoiceIME",
+                            L"开源仓库：https://github.com/HongJintao/XuyuanIME",
                             L"关于许愿输入法", MB_OK | MB_ICONINFORMATION);
             } else if (id >= SB_M_SYM && id < SB_M_SYM + nSym) {
                 SendUnicodeText(kSbSyms[id - SB_M_SYM]);
@@ -1249,6 +1589,79 @@ static LRESULT CALLBACK SbWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// v3.1：状态栏只在「许愿输入法被选中为当前输入法」时显示（跟随前台窗口所在的输入线程查登记表）
+static void SbTickVisibility(HWND hwnd) {
+    if (!g_actShm) g_actShm = xuyuan::ImeActiveOpen();
+    bool want = IniInt(L"statusbar", L"visible", 1) != 0;
+    if (!want) {
+        if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
+        return;
+    }
+    HWND fg = GetForegroundWindow();
+    DWORD pid = 0, tid = 0;
+    if (fg) tid = GetWindowThreadProcessId(fg, &pid);
+    bool on = false;
+    if (pid == GetCurrentProcessId()) on = true;   // 前台是本程序自己的窗口（语音条/设置/托盘菜单）时保持显示
+    else if (pid && tid) on = xuyuan::ImeActiveHas(g_actShm, pid, tid);
+    bool vis = IsWindowVisible(hwnd) != FALSE;
+    if (on && !vis) {
+        SbLoadState();
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    } else if (!on && vis) {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+// v3.1：从 config.ini 读 [ui] 语音条外观（启动时 + 热重载共用）
+static void LoadBarUiFromIni() {
+    g_barFontFace = IniStr(L"ui", L"bar_font", L"Microsoft YaHei UI");
+    g_barFontSize = IniInt(L"ui", L"bar_font_size", 15);
+    if (g_barFontSize < 8) g_barFontSize = 8;
+    if (g_barFontSize > 36) g_barFontSize = 36;
+    g_barRadius = IniInt(L"ui", L"bar_radius", 14);
+    if (g_barRadius < 0) g_barRadius = 0;
+    if (g_barRadius > 30) g_barRadius = 30;
+    g_barOpacity = IniInt(L"ui", L"bar_opacity", 98);
+    if (g_barOpacity < 30) g_barOpacity = 30;
+    if (g_barOpacity > 100) g_barOpacity = 100;
+    g_barBg = HexToColor(IniStr(L"ui", L"bar_bg", L"1C1D22"), RGB(28, 29, 34));
+    g_barFg = HexToColor(IniStr(L"ui", L"bar_fg", L"E4E7EE"), RGB(228, 231, 238));
+    g_barAccent = HexToColor(IniStr(L"ui", L"bar_accent", L"2C66DE"), RGB(44, 102, 222));
+}
+
+// v3.1：把当前 g_bar* 外观应用到已创建的语音条窗口（字体 / 圆角 / 透明度 / 重绘）
+static void ApplyBarUi() {
+    int fsz = g_barFontSize < 8 ? 8 : (g_barFontSize > 36 ? 36 : g_barFontSize);
+    HFONT nf = CreateFontW(-S(fsz), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                           DEFAULT_PITCH | FF_DONTCARE, g_barFontFace.c_str());
+    HFONT nb = CreateFontW(-S(fsz), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                           DEFAULT_PITCH | FF_DONTCARE, g_barFontFace.c_str());
+    if (nf) { if (g_font) DeleteObject(g_font); g_font = nf; }
+    if (nb) { if (g_fontBold) DeleteObject(g_fontBold); g_fontBold = nb; }
+    if (g_hwnd) {
+        RECT rc;
+        GetWindowRect(g_hwnd, &rc);
+        int w = rc.right - rc.left, h = rc.bottom - rc.top;
+        float sc = g_scale > 0.1f ? g_scale : 1.0f;
+        int r = (int)(g_barRadius * sc + 0.5f);
+        if (r > h / 2) r = h / 2;
+        SetWindowRgn(g_hwnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, r > 0 ? r : 1, r > 0 ? r : 1), TRUE);
+        LONG_PTR ex = GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE);
+        if (g_barOpacity < 100) {
+            if (!(ex & WS_EX_LAYERED)) SetWindowLongPtrW(g_hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+            SetLayeredWindowAttributes(g_hwnd, 0, (BYTE)(g_barOpacity * 255 / 100), LWA_ALPHA);
+        } else if (ex & WS_EX_LAYERED) {
+            SetWindowLongPtrW(g_hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
+            SetWindowPos(g_hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+    }
+    if (g_sb) InvalidateRect(g_sb, nullptr, FALSE);
 }
 
 static void CreateStatusBar(HINSTANCE hInst) {
@@ -1284,8 +1697,8 @@ static void CreateStatusBar(HINSTANCE hInst) {
     int r = S(8);
     SetWindowRgn(g_sb, CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r), TRUE);
     SetTimer(g_sb, WM_SB_TICK, 400, nullptr);
-    if (IniInt(L"statusbar", L"visible", 1)) ShowWindow(g_sb, SW_SHOWNOACTIVATE);
-    Log(L"statusbar created visible=%d cn=%d punct=%d", IniInt(L"statusbar", L"visible", 1), (int)g_sbChinese, (int)g_sbPunct);
+    // v3.1：初始不无条件显示——由 SbTickVisibility 根据「许愿输入法是否被选中」决定显隐
+    Log(L"statusbar created pref_visible=%d cn=%d punct=%d", IniInt(L"statusbar", L"visible", 1), (int)g_sbChinese, (int)g_sbPunct);
 }
 
 // ---------------------------------------------------------------- window proc
@@ -1308,7 +1721,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                      DEFAULT_PITCH | FF_DONTCARE, g_barFontFace.c_str());
             SetTimer(hwnd, TIMER_TOPMOST, 2000, nullptr);
+            SetTimer(hwnd, TIMER_UI, 800, nullptr);   // v3.1：config.ini 外观热重载
             AddTrayIcon(hwnd);
+            return 0;
+        }
+        case WM_APP_HOLD_REPLAY: {
+            // v3.2：补发被按住说话吞掉的目标键（组合键场景），钩子对这一次注入放行
+            bool extended = (g_holdVk == VK_RMENU || g_holdVk == VK_RCONTROL || g_holdVk == VK_INSERT ||
+                             g_holdVk == VK_DELETE || g_holdVk == VK_HOME || g_holdVk == VK_END ||
+                             g_holdVk == VK_PRIOR || g_holdVk == VK_NEXT);
+            INPUT in;
+            memset(&in, 0, sizeof(in));
+            in.type = INPUT_KEYBOARD;
+            in.ki.wVk = (WORD)g_holdVk;
+            in.ki.wScan = (WORD)MapVirtualKeyW(g_holdVk, MAPVK_VK_TO_VSC);
+            in.ki.dwFlags = extended ? KEYEVENTF_EXTENDEDKEY : 0;
+            g_holdReplayDown = true;
+            g_holdForwardUp = true;
+            SendInput(1, &in, sizeof(INPUT));
+            Log(L"hold canceled -> replay key vk=0x%02X sent=%d", g_holdVk, (int)GetLastError());
             return 0;
         }
         case WM_APP_WINH: {
@@ -1332,6 +1763,34 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER:
             if (wp == TIMER_TOPMOST) {
                 SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            } else if (wp == TIMER_HOLD_START) {
+                // v3.2 按住说话：按住 ≥140ms 且期间没按别的键 → 开始录音
+                KillTimer(hwnd, TIMER_HOLD_START);
+                if (g_holdDown && !g_holdCanceled && !g_holdActive && g_modelReady.load()) {
+                    int st = g_state.load();
+                    if (st == ST_IDLE || st == ST_CONT) {
+                        g_holdActive = true;
+                        PostCmd(CMD_POINT_START);
+                        Log(L"hold-to-talk start key=%s", g_holdHotkeyRaw.c_str());
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                }
+            } else if (wp == TIMER_UI) {
+                // v3.1：设置界面改了语音条外观（config.ini [ui]）后无需重启，自动热重载
+                WIN32_FILE_ATTRIBUTE_DATA fad{};
+                long long stamp = 0;
+                if (GetFileAttributesExW(g_iniPath.c_str(), GetFileExInfoStandard, &fad))
+                    stamp = ((long long)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
+                if (stamp != 0 && stamp != g_cfgStamp) {
+                    g_cfgStamp = stamp;
+                    LoadBarUiFromIni();
+                    ApplyBarUi();
+                    LoadBehaviorFromIni();   // v3.2：标点风格 / 纠错学习开关热重载
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    Log(L"bar ui+behavior reloaded font=%s size=%d radius=%d opacity=%d punct=%s learn=%d",
+                        g_barFontFace.c_str(), g_barFontSize, g_barRadius, g_barOpacity,
+                        xuyuan::PunctModeName(g_punctMode), (int)g_learnEnabled);
+                }
             }
             return 0;
         case WM_PAINT:
@@ -1352,6 +1811,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_HOTKEY:
             if ((int)wp == HK_POINT) TogglePoint();
             else if ((int)wp == HK_CONT) ToggleCont();
+            else if ((int)wp == HK_LEARN) LearnFromSelection();
             return 0;
         case WM_LBUTTONDOWN: {
             POINT pt;
@@ -1409,11 +1869,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             } else if (id == 2) {
                 ShellExecuteW(nullptr, L"open", g_exeDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            } else if (id == 12) {
+                LearnFromSelection();
             } else if (id == 11) {
                 if (g_sb) {
-                    bool vis = IsWindowVisible(g_sb) != FALSE;
-                    IniWriteInt(L"statusbar", L"visible", vis ? 0 : 1);
-                    if (vis) ShowWindow(g_sb, SW_HIDE);
+                    // v3.1：visible=1 跟随输入法自动显隐；0 手动隐藏。托盘开关按偏好值取反
+                    bool want = IniInt(L"statusbar", L"visible", 1) != 0;
+                    IniWriteInt(L"statusbar", L"visible", want ? 0 : 1);
+                    if (want) ShowWindow(g_sb, SW_HIDE);
                     else { SbLoadState(); ShowWindow(g_sb, SW_SHOWNOACTIVATE); InvalidateRect(g_sb, nullptr, FALSE); }
                 }
             } else if (id == 10) {
@@ -1436,9 +1899,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_sb) DestroyWindow(g_sb);
             RemoveTrayIcon(hwnd);
             KillTimer(hwnd, TIMER_TOPMOST);
+            KillTimer(hwnd, TIMER_UI);
             if (g_kbHook) { UnhookWindowsHookEx(g_kbHook); g_kbHook = nullptr; }
             UnregisterHotKey(hwnd, HK_POINT);
             UnregisterHotKey(hwnd, HK_CONT);
+            UnregisterHotKey(hwnd, HK_LEARN);
             if (g_font) DeleteObject(g_font);
             if (g_fontBold) DeleteObject(g_fontBold);
             g_font = g_fontBold = nullptr;
@@ -1538,10 +2003,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     g_iniPath = g_exeDir + L"\\config.ini";
     g_logPath = g_exeDir + L"\\xuyuan.log";
     g_hotwordsPath = g_exeDir + L"\\hotwords.txt";
+    g_learnedPath = LearnedHotwordsPath();
 
     EnsureDefaultConfig();
     g_hotkeyPointStr = IniStr(L"general", L"point_hotkey", L"Ctrl+Alt+S");
     g_hotkeyContStr = IniStr(L"general", L"continuous_hotkey", L"Ctrl+Alt+C");
+    g_hotkeyLearnStr = IniStr(L"general", L"learn_hotkey", L"Ctrl+Alt+L");
+    g_holdHotkeyRaw = IniStr(L"general", L"hold_hotkey", L"RAlt");
+    g_holdVk = ParseHoldVk(g_holdHotkeyRaw);
+    if (g_holdVk == 0) g_holdHotkeyRaw.clear();
     g_threads = IniInt(L"general", L"threads", 2);
     if (g_threads < 1) g_threads = 1;
     if (g_threads > 8) g_threads = 8;
@@ -1550,7 +2020,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         g_clipboardMode = (pm == L"clipboard");
     }
     g_appendSpace = IniInt(L"general", L"append_space", 0) != 0;
-    g_autoPunct = IniInt(L"general", L"auto_punct", 1) != 0;
+    LoadBehaviorFromIni();   // v3.2：标点风格 punct_mode（兼容旧 auto_punct）+ 纠错学习开关
     {
         std::wstring es = IniStr(L"general", L"endpoint_silence", L"0.8");
         g_endpointSilence = (float)_wtof(es.c_str());
@@ -1567,6 +2037,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     g_joiName = IniStr(L"asr", L"joiner", L"joiner.int8.onnx");
     g_tokName = IniStr(L"asr", L"tokens", L"tokens.txt");
     g_decodingMethod = IniStr(L"asr", L"decoding_method", L"greedy_search");
+    g_hotwordsBias = IniInt(L"asr", L"hotwords_bias", 1) != 0;
+    {
+        std::wstring hs = IniStr(L"asr", L"hotwords_score", L"1.5");
+        g_hotwordsScore = (float)_wtof(hs.c_str());
+        if (!(g_hotwordsScore >= 0.1f)) g_hotwordsScore = 1.5f;
+        if (g_hotwordsScore > 5.0f) g_hotwordsScore = 5.0f;
+    }
     g_maxActivePaths = IniInt(L"asr", L"max_active_paths", 4);
     if (g_maxActivePaths < 1) g_maxActivePaths = 1;
     if (g_maxActivePaths > 32) g_maxActivePaths = 32;
@@ -1578,23 +2055,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (g_rule3 > 60.0f) g_rule3 = 60.0f;
     }
 
-    // [ui] 语音条外观 DIY
-    g_barFontFace = IniStr(L"ui", L"bar_font", L"Microsoft YaHei UI");
-    g_barFontSize = IniInt(L"ui", L"bar_font_size", 15);
-    if (g_barFontSize < 8) g_barFontSize = 8;
-    if (g_barFontSize > 36) g_barFontSize = 36;
-    g_barRadius = IniInt(L"ui", L"bar_radius", 14);
-    if (g_barRadius < 0) g_barRadius = 0;
-    if (g_barRadius > 30) g_barRadius = 30;
-    g_barOpacity = IniInt(L"ui", L"bar_opacity", 98);
-    if (g_barOpacity < 30) g_barOpacity = 30;
-    if (g_barOpacity > 100) g_barOpacity = 100;
-    g_barBg = HexToColor(IniStr(L"ui", L"bar_bg", L"1C1D22"), RGB(28, 29, 34));
-    g_barFg = HexToColor(IniStr(L"ui", L"bar_fg", L"E4E7EE"), RGB(228, 231, 238));
-    g_barAccent = HexToColor(IniStr(L"ui", L"bar_accent", L"2C66DE"), RGB(44, 102, 222));
+    // [ui] 语音条外观 DIY（v3.1：运行中自动热重载，改设置即生效）
+    LoadBarUiFromIni();
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(g_iniPath.c_str(), GetFileExInfoStandard, &fad))
+            g_cfgStamp = ((long long)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
+    }
 
     ParseHotkey(g_hotkeyPointStr, g_hotkeyPointMod, g_hotkeyPointVk);
     ParseHotkey(g_hotkeyContStr, g_hotkeyContMod, g_hotkeyContVk);
+    ParseHotkey(g_hotkeyLearnStr, g_hotkeyLearnMod, g_hotkeyLearnVk);
 
     // 自检模式：不建窗口、不抢单实例锁（主程序已开着时也能跑）
     if (selftest) return RunSelfTest(selftestWav);
@@ -1676,10 +2147,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             SetLayeredWindowAttributes(g_hwnd, 0, (BYTE)(g_barOpacity * 255 / 100), LWA_ALPHA);
         }
     }
-    // Win+H 拦截（默认关闭；config intercept_win_h=1 开启）
-    if (g_interceptWinH) {
+    // 低级键盘钩子：按住说话（默认开）+ Win+H 拦截（默认关）
+    if (g_interceptWinH || g_holdVk) {
         g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKbProc, hInst, 0);
-        Log(L"Win+H hook installed=%d", g_kbHook ? 1 : 0);
+        Log(L"kb hook installed=%d hold_vk=0x%02X winh=%d", g_kbHook ? 1 : 0, g_holdVk, (int)g_interceptWinH);
     }
     Log(L"bar ui font=%s size=%d radius=%d opacity=%d bg=%02X%02X%02X fg=%02X%02X%02X accent=%02X%02X%02X",
         g_barFontFace.c_str(), g_barFontSize, g_barRadius, g_barOpacity,
@@ -1691,13 +2162,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     CreateStatusBar(hInst);
 
     // 热键
-    bool hkP = false, hkC = false;
+    bool hkP = false, hkC = false, hkL = false;
     if (g_hotkeyPointVk) hkP = RegisterHotKey(g_hwnd, HK_POINT, g_hotkeyPointMod, g_hotkeyPointVk) != 0;
     if (g_hotkeyContVk) hkC = RegisterHotKey(g_hwnd, HK_CONT, g_hotkeyContMod, g_hotkeyContVk) != 0;
+    if (g_learnEnabled && g_hotkeyLearnVk) hkL = RegisterHotKey(g_hwnd, HK_LEARN, g_hotkeyLearnMod, g_hotkeyLearnVk) != 0;
     LogInputDevices();
-    Log(L"start hotkey point=%s ok=%d cont=%s ok=%d threads=%d clipboard=%d auto_punct=%d silence=%.2f",
-        g_hotkeyPointStr.c_str(), (int)hkP, g_hotkeyContStr.c_str(), (int)hkC, g_threads, (int)g_clipboardMode,
-        (int)g_autoPunct, (double)g_endpointSilence);
+    Log(L"start hotkey point=%s ok=%d cont=%s ok=%d learn=%s ok=%d hold=%s(vk=0x%02X) threads=%d clipboard=%d punct=%s learn_on=%d silence=%.2f bias=%d score=%.2f",
+        g_hotkeyPointStr.c_str(), (int)hkP, g_hotkeyContStr.c_str(), (int)hkC, g_hotkeyLearnStr.c_str(), (int)hkL,
+        g_holdHotkeyRaw.c_str(), g_holdVk, g_threads, (int)g_clipboardMode, xuyuan::PunctModeName(g_punctMode),
+        (int)g_learnEnabled, (double)g_endpointSilence, (int)g_hotwordsBias, (double)g_hotwordsScore);
 
     std::thread(WorkerThread).detach();
     std::thread(RecorderThread).detach();

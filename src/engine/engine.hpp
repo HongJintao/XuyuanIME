@@ -34,6 +34,10 @@ struct EngineSettings {
     bool lm = true;           // 上下文语言模型（词 bigram），需已加载 bigram.bin
     int maxCands = 60;
     double lmLambda = 0.8;    // v3.0：bigram 插值权重 P = λ·P(w|prev) + (1-λ)·P(w)（0.05~0.99）
+    // v3.1：上下文预测（联想）可调参数
+    int assocCount = 9;             // 联想候选数量（3~9）
+    double assocMinProb = 0.0025;   // 联想最低搭配概率 P(w|prev)（0.0001~0.5，默认 0.25%）
+    int assocMinLen = 2;            // 联想词最少字数（1~4，默认 2：只出≥2字的词）
 };
 
 // 智能联想候选（v3.0）：由已上屏上下文按 bigram 预测的「下一个词」
@@ -51,6 +55,8 @@ public:
     // dict_path: dictionary.bin（UTF-8 路径）；user_path: 用户词库 TSV（可为空串=不持久化）
     bool Load(const std::string& dict_path, const std::string& user_path = "");
     bool SaveUser();
+    // v3.1：用户词库文件变化后热重载（设置界面导入/外部编辑 user_dict.tsv 立即生效，不必重启宿主）
+    bool ReloadUser(const std::string& user_path);
 
     // 上下文语言模型：bigram.bin（词 id 与 dictionary.bin 一一对应）。可在 Load() 之后调用。
     bool LoadBigram(const std::string& path);
@@ -78,7 +84,8 @@ public:
 
     // ---- 智能联想（v3.0，需要 bigram.bin）----
     // 根据上下文（上一句上屏的最后一个词）预测下一个词，按条件概率从高到低
-    std::vector<Prediction> Predict(int n = 9) const;
+    // n <= 0 时使用 settings().assocCount；门槛与最短词长来自 settings()（assocMinProb / assocMinLen）
+    std::vector<Prediction> Predict(int n = 0) const;
     // 选中联想词上屏：学习 + 保存 + 把上下文推进到该词（可连续链式联想）
     std::wstring CommitPrediction(int wordId);
     // 直接设定/读取上下文词 id（-1 = 无上下文）

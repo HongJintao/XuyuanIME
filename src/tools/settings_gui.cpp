@@ -19,14 +19,15 @@
 #include <algorithm>
 #include <cstdio>
 #include <cwchar>
+#include <cstring>
 
 static const wchar_t* kTitle      = L"许愿输入法 · 设置";
-static const wchar_t* kVersion    = L"3.0.0";
-static const wchar_t* kBuildDate  = L"2026-12-23";
-static const wchar_t* kRepoUrl    = L"https://github.com/HongJintao/VoiceIME";
-static const wchar_t* kReleasesUrl = L"https://github.com/HongJintao/VoiceIME/releases";
+static const wchar_t* kVersion    = L"3.2.0";
+static const wchar_t* kBuildDate  = L"2026-12-31";
+static const wchar_t* kRepoUrl    = L"https://github.com/HongJintao/XuyuanIME";
+static const wchar_t* kReleasesUrl = L"https://github.com/HongJintao/XuyuanIME/releases";
 static const wchar_t* kDefaultFeedUrl =
-    L"https://raw.githubusercontent.com/HongJintao/VoiceIME/main/dicts/hotwords_feed.txt";
+    L"https://raw.githubusercontent.com/HongJintao/XuyuanIME/main/dicts/hotwords_feed.txt";
 
 // ---------------------------------------------------------------- ids
 enum {
@@ -39,6 +40,7 @@ enum {
     IDC_CHK_BASE = 1100,   // 1100..1108 模糊音
     IDC_ALL_ON = 1110, IDC_ONLY_ZH = 1111, IDC_ALL_OFF = 1112,
     IDC_LM = 1120, IDC_ABBREV = 1121, IDC_PREFIX = 1122, IDC_ASSOC = 1123, IDC_PAGESIZE = 1124,
+    IDC_ASSOC_COUNT = 1125, IDC_ASSOC_MINPROB = 1126, IDC_ASSOC_MINLEN = 1127,   // v3.1：联想（上下文预测）参数
 
     // 外观页（候选框）
     IDC_UI_PRESET = 1200, IDC_UI_FONTFACE = 1201, IDC_UI_FONTSIZE = 1202, IDC_UI_IDXFACE = 1203,
@@ -60,6 +62,8 @@ enum {
     IDC_V_POINTKEY = 1320, IDC_V_CONTKEY = 1321, IDC_V_THREADS = 1322, IDC_V_PASTE = 1323,
     IDC_V_AUTOPUNCT = 1324, IDC_V_SPACE = 1325, IDC_V_SILENCE = 1326, IDC_V_DEVICE = 1327,
     IDC_V_WINH = 1328, IDC_V_MODELDIR = 1329, IDC_V_BROWSE = 1330,
+    IDC_V_PUNCTMODE = 1331, IDC_V_HOLDKEY = 1332, IDC_V_HOTWORD_BIAS = 1333,
+    IDC_V_LEARN = 1334, IDC_V_LEARNKEY = 1335,
 
     // 高级页
     IDC_A_MAXCANDS = 1340, IDC_A_LAMBDA = 1341, IDC_A_DECODE = 1342, IDC_A_PATHS = 1343,
@@ -108,6 +112,8 @@ static const BarTheme kBarThemes[3] = {
 static const int kFontSizes[] = { 12, 14, 16, 18, 20, 22, 24, 26, 28, 32 };
 static const int kBarFontSizes[] = { 12, 13, 14, 15, 16, 18, 20 };
 static const int kPageSizes[] = { 5, 7, 9 };
+static const int kAssocCounts[] = { 3, 4, 5, 6, 7, 8, 9 };
+static const int kAssocMinLens[] = { 1, 2, 3, 4 };
 
 // ---------------------------------------------------------------- paths & ini
 static std::wstring ExeDir() {
@@ -191,8 +197,45 @@ static std::string WToU8(const std::wstring& w) {
     WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, nullptr, nullptr);
     return s;
 }
-static std::wstring ReadFileW(const std::wstring& path, size_t maxBytes = 8u << 20) {
-    return U8ToW(ReadFileBytes(path, maxBytes));
+static bool IsValidUtf8(const std::string& s) {
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        size_t k;
+        if (c < 0x80) { ++i; continue; }
+        else if ((c & 0xE0) == 0xC0) { k = 1; if (c < 0xC2) return false; }
+        else if ((c & 0xF0) == 0xE0) { k = 2; }
+        else if ((c & 0xF8) == 0xF0) { k = 3; if (c > 0xF4) return false; }
+        else return false;
+        if (i + k >= n) return false;
+        for (size_t j = 1; j <= k; ++j) if (((unsigned char)s[i + j] & 0xC0) != 0x80) return false;
+        i += k + 1;
+    }
+    return true;
+}
+// v3.1：自动识别编码——UTF-16LE/BE（QQ 拼音导出的词库就是 UTF-16LE BOM）、UTF-8（含无 BOM）、GBK/CP_ACP 兜底
+static std::wstring ReadFileW(const std::wstring& path, size_t maxBytes = 24u << 20) {
+    std::string b = ReadFileBytes(path, maxBytes);
+    if (b.size() >= 2 && (unsigned char)b[0] == 0xFF && (unsigned char)b[1] == 0xFE) {   // UTF-16LE
+        size_t n = (b.size() - 2) / 2;
+        std::wstring w(n, L'\0');
+        if (n) memcpy(&w[0], b.data() + 2, n * 2);
+        return w;
+    }
+    if (b.size() >= 2 && (unsigned char)b[0] == 0xFE && (unsigned char)b[1] == 0xFF) {   // UTF-16BE
+        size_t n = (b.size() - 2) / 2;
+        std::wstring w(n, L'\0');
+        for (size_t i = 0; i < n; ++i)
+            w[i] = (wchar_t)((((unsigned char)b[2 + 2 * i]) << 8) | (unsigned char)b[3 + 2 * i]);
+        return w;
+    }
+    if (!b.empty() && IsValidUtf8(b)) return U8ToW(b);
+    // GBK / 系统 ANSI 代码页
+    int n = MultiByteToWideChar(CP_ACP, 0, b.data(), (int)b.size(), nullptr, 0);
+    if (n <= 0) return L"";
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_ACP, 0, b.data(), (int)b.size(), &w[0], n);
+    return w;
 }
 static bool WriteFileUtf8(const std::wstring& path, const std::wstring& text, bool bom = false) {
     FILE* f = _wfopen(path.c_str(), L"wb");
@@ -260,6 +303,7 @@ static bool g_loading = false;
 
 static HWND g_chk[9] = {0};
 static HWND g_abbrev = nullptr, g_prefix = nullptr, g_lm = nullptr, g_assoc = nullptr, g_pageSize = nullptr;
+static HWND g_assocCount = nullptr, g_assocMinProb = nullptr, g_assocMinLen = nullptr;
 static HWND g_status = nullptr, g_wbInfo = nullptr, g_wbStatus = nullptr;
 
 // 高 DPI：所有逻辑像素经 Sc() 换算为物理像素，避免系统位图拉伸导致发虚
@@ -359,7 +403,95 @@ static int ComboIndexForInt(HWND cb, const int* values, int n, int cur) {
 }
 
 // ---------------------------------------------------------------- wordbook
-struct DictEntry { std::wstring word, letters; double weight; };
+struct DictEntry {
+    std::wstring word, letters;
+    double weight = 1.5;
+    std::wstring syl;    // v3.1：可选，音节长度数字串（"22" = 两音节各 2 字母；QQ 拼音词库的隔音信息）
+    double freq = 0;     // v3.1：可选，主词典口径的词频（>0 时引擎用它参与打分；0 = 用默认 200）
+};
+
+// v3.1：QQ 拼音导出的词库（UTF-16LE 文本）形如：
+//   hao 好 1304, hao 68 h 1236
+//   zuo'zuo'ye 做作业 1, ...
+// 第一列拼音（' 分隔音节），第二列词，第三列词频（后面逗号起是同拼音的其他读法，忽略）
+static bool LooksLikeQQPinyin(const std::wstring& text) {
+    int qq = 0, other = 0;
+    size_t pos = 0;
+    for (int lineNo = 0; lineNo < 40 && pos < text.size(); ++lineNo) {
+        size_t nl = text.find(L'\n', pos);
+        std::wstring line = Trim(nl == std::wstring::npos ? text.substr(pos) : text.substr(pos, nl - pos));
+        pos = (nl == std::wstring::npos) ? text.size() : nl + 1;
+        if (line.empty()) continue;
+        // 第一段：拼音字母和 '
+        size_t sp = line.find_first_of(L" \t");
+        if (sp == std::wstring::npos) { ++other; continue; }
+        std::wstring py = line.substr(0, sp);
+        bool pyOk = !py.empty();
+        for (wchar_t c : py) if (!((c >= L'a' && c <= L'z') || c == L'\'')) { pyOk = false; break; }
+        std::wstring rest = Trim(line.substr(sp));
+        size_t sp2 = rest.find_first_of(L" \t");
+        std::wstring word = sp2 == std::wstring::npos ? rest : rest.substr(0, sp2);
+        std::wstring tail = sp2 == std::wstring::npos ? L"" : Trim(rest.substr(sp2));
+        bool hasCn = false;
+        for (wchar_t c : word) if (c > 0x7F) { hasCn = true; break; }
+        bool hasNum = !tail.empty() && tail[0] >= L'0' && tail[0] <= L'9';
+        if (pyOk && hasCn && hasNum) ++qq; else ++other;
+    }
+    return qq >= 3 && qq > other;
+}
+
+static std::vector<DictEntry> ParseQQPinyin(const std::wstring& text, int* badLines = nullptr) {
+    std::vector<DictEntry> out;
+    int bad = 0;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find(L'\n', pos);
+        std::wstring line = Trim(nl == std::wstring::npos ? text.substr(pos) : text.substr(pos, nl - pos));
+        pos = (nl == std::wstring::npos) ? text.size() : nl + 1;
+        if (line.empty() || line[0] == L'#') continue;
+        size_t sp = line.find_first_of(L" \t");
+        if (sp == std::wstring::npos) { ++bad; continue; }
+        std::wstring py = line.substr(0, sp);
+        std::wstring rest = Trim(line.substr(sp));
+        size_t sp2 = rest.find_first_of(L" \t");
+        std::wstring word = sp2 == std::wstring::npos ? rest : rest.substr(0, sp2);
+        std::wstring tail = sp2 == std::wstring::npos ? L"" : Trim(rest.substr(sp2));
+        // 1) 拼音合法 + 拆音节
+        bool pyOk = !py.empty();
+        std::wstring letters, syl;
+        size_t start = 0;
+        while (pyOk && start <= py.size()) {
+            size_t q = py.find(L'\'', start);
+            std::wstring part = py.substr(start, q == std::wstring::npos ? std::wstring::npos : q - start);
+            if (part.empty() || part.size() > 6) { pyOk = false; break; }
+            for (wchar_t c : part) if (c < L'a' || c > L'z') { pyOk = false; break; }
+            if (!pyOk) break;
+            letters += part;
+            syl.push_back((wchar_t)(L'0' + (int)part.size()));
+            if (q == std::wstring::npos) break;
+            start = q + 1;
+        }
+        if (!pyOk || letters.empty() || letters.size() > 48 || syl.size() > 16) { ++bad; continue; }
+        // 2) 词：必须含中文，长度合理
+        bool hasCn = false;
+        for (wchar_t c : word) if (c > 0x7F) { hasCn = true; break; }
+        if (!hasCn || word.size() > 24) { ++bad; continue; }
+        // 3) 词频：第三列开头的数字
+        long long f = 0;
+        for (wchar_t c : tail) { if (c >= L'0' && c <= L'9') f = f * 10 + (c - L'0'); else break; if (f > 100000000LL) break; }
+        if (f < 1) { ++bad; continue; }
+        // 权重换算：主词典词频口径 = QQ 词频 × 30（标定自「你/好/今天/吃饭」等常用词），偏好列只留 0.05 避免多段累加偏置
+        double freqMain = (double)f * 30.0;
+        if (freqMain < 1) freqMain = 1;
+        if (freqMain > 1e7) freqMain = 1e7;
+        DictEntry e;
+        e.word = word; e.letters = letters; e.weight = 0.05; e.syl = syl; e.freq = freqMain;
+        out.push_back(e);
+    }
+    if (badLines) *badLines = bad;
+    return out;
+}
+
 
 static std::vector<DictEntry> ParseWordbook(const std::wstring& text) {
     std::vector<DictEntry> out;
@@ -416,6 +548,11 @@ static std::vector<DictEntry> ParseWordbook(const std::wstring& text) {
     return out;
 }
 
+static std::vector<DictEntry> ParseAnyWordbook(const std::wstring& text) {
+    if (LooksLikeQQPinyin(text)) return ParseQQPinyin(text);
+    return ParseWordbook(text);
+}
+
 static int CountUserEntries() {
     std::wstring t = ReadFileW(UserDictPath());
     int n = 0;
@@ -429,9 +566,10 @@ static int CountUserEntries() {
     return n;
 }
 
-// 合并写入 user_dict.tsv：返回 (新增数, 更新数)
+// 合并写入 user_dict.tsv：返回 (新增数, 更新数)；v3.1 保留第 4 列音节长度串与第 5 列词频（导入 QQ 词库用）
 static void MergeIntoUserDict(const std::vector<DictEntry>& entries, int* added, int* updated) {
-    std::map<std::wstring, double> existing;
+    struct Rec { double weight = 0.5; std::wstring syl; double freq = 0; };
+    std::map<std::wstring, Rec> existing;
     std::vector<std::wstring> order;
     std::wstring cur = ReadFileW(UserDictPath());
     size_t pos = 0;
@@ -440,34 +578,60 @@ static void MergeIntoUserDict(const std::vector<DictEntry>& entries, int* added,
         std::wstring line = Trim(nl == std::wstring::npos ? cur.substr(pos) : cur.substr(pos, nl - pos));
         pos = (nl == std::wstring::npos) ? cur.size() : nl + 1;
         if (line.empty() || line[0] == L'#') continue;
-        size_t t1 = line.find(L'\t'), t2 = t1 == std::wstring::npos ? std::wstring::npos : line.find(L'\t', t1 + 1);
-        if (t1 == std::wstring::npos || t2 == std::wstring::npos) continue;
-        std::wstring key = line.substr(0, t1) + L"\t" + line.substr(t1 + 1, t2 - t1 - 1);
-        double w = _wtof(line.substr(t2 + 1).c_str());
-        if (w <= 0) w = 0.5;
+        size_t t1 = line.find(L'\t');
+        if (t1 == std::wstring::npos) continue;
+        size_t t2 = line.find(L'\t', t1 + 1);
+        size_t t3 = t2 == std::wstring::npos ? std::wstring::npos : line.find(L'\t', t2 + 1);
+        size_t t4 = t3 == std::wstring::npos ? std::wstring::npos : line.find(L'\t', t3 + 1);
+        std::wstring key = line.substr(0, t1) + L"\t" + line.substr(t1 + 1, (t2 == std::wstring::npos ? line.size() : t2) - t1 - 1);
+        Rec r;
+        if (t2 != std::wstring::npos) {
+            std::wstring wstr = t3 == std::wstring::npos ? line.substr(t2 + 1) : line.substr(t2 + 1, t3 - t2 - 1);
+            r.weight = _wtof(wstr.c_str());
+            if (r.weight <= 0) r.weight = 0.5;
+        }
+        if (t3 != std::wstring::npos) r.syl = t4 == std::wstring::npos ? line.substr(t3 + 1) : line.substr(t3 + 1, t4 - t3 - 1);
+        if (t4 != std::wstring::npos) r.freq = _wtof(line.substr(t4 + 1).c_str());
         if (existing.find(key) == existing.end()) order.push_back(key);
-        if (existing[key] < w) existing[key] = w;
+        existing[key] = r;
     }
     *added = *updated = 0;
     for (const auto& e : entries) {
         std::wstring key = e.word + L"\t" + e.letters;
         auto it = existing.find(key);
         if (it == existing.end()) {
-            existing[key] = e.weight;
+            Rec r; r.weight = e.weight; r.syl = e.syl; r.freq = e.freq;
+            existing[key] = r;
             order.push_back(key);
             ++*added;
         } else {
-            if (e.weight > it->second) { it->second = e.weight; ++*updated; }
+            Rec& r = it->second;
+            bool ch = false;
+            if (e.weight > r.weight) { r.weight = e.weight; ch = true; }
+            if (!e.syl.empty() && r.syl.empty()) { r.syl = e.syl; ch = true; }
+            if (e.freq > r.freq) { r.freq = e.freq; ch = true; }
+            if (ch) ++*updated;
         }
     }
-    std::wstring out = L"# XuyuanIME user dictionary: word<TAB>letters<TAB>weight\r\n";
+    std::wstring out = L"# XuyuanIME user dictionary: word<TAB>letters<TAB>weight<TAB>syllable-lens<TAB>freq\r\n";
     for (const auto& key : order) {
         auto it = existing.find(key);
         if (it == existing.end()) continue;
+        const Rec& r = it->second;
         wchar_t wbuf[32];
-        _snwprintf(wbuf, 31, L"%.3f", it->second);
+        _snwprintf(wbuf, 31, L"%.3f", r.weight);
         wbuf[31] = 0;
-        out += key + L"\t" + wbuf + L"\r\n";
+        out += key + L"\t" + wbuf;
+        if (!r.syl.empty() || r.freq > 0) {
+            out += L"\t" + r.syl;
+            if (r.freq > 0) {
+                wchar_t fbuf[32];
+                _snwprintf(fbuf, 31, L"%.0f", r.freq);
+                fbuf[31] = 0;
+                out += L"\t" + std::wstring(fbuf);
+            }
+        }
+        out += L"\r\n";
     }
     WriteFileUtf8(UserDictPath(), out, false);
 }
@@ -589,11 +753,11 @@ static void DoImport(HWND hwnd) {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = L"许愿词库 (*.zip;*.md;*.txt;*.tsv)\0*.zip;*.md;*.txt;*.tsv\0所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFilter = L"词库 (*.zip;*.md;*.txt;*.tsv)\0*.zip;*.md;*.txt;*.tsv\0所有文件 (*.*)\0*.*\0";
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH * 2;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
-    ofn.lpstrTitle = L"导入词库（.zip / .md / .txt / .tsv）";
+    ofn.lpstrTitle = L"导入词库（.zip / .md / .txt / .tsv，兼容 QQ 拼音导出词库）";
     if (!GetOpenFileNameW(&ofn)) return;
     std::wstring path = file;
     std::wstring lower = path;
@@ -633,15 +797,15 @@ static void DoImport(HWND hwnd) {
             return ends(a, L".md") > ends(b, L".md");
         });
         for (const auto& f : files) {
-            auto e = ParseWordbook(ReadFileW(f));
+            auto e = ParseAnyWordbook(ReadFileW(f));
             entries.insert(entries.end(), e.begin(), e.end());
         }
         RemoveTree(tmp);
     } else {
-        entries = ParseWordbook(ReadFileW(path));
+        entries = ParseAnyWordbook(ReadFileW(path));
     }
     if (entries.empty()) {
-        MessageBoxW(hwnd, L"没有从文件里解析到有效词条。\n支持 Markdown 表格（词语 | 全拼 | 权重）或 TSV（词语<TAB>全拼<TAB>权重）。", kTitle, MB_OK | MB_ICONWARNING);
+        MessageBoxW(hwnd, L"没有从文件里解析到有效词条。\n支持 Markdown 表格（词语 | 全拼 | 权重）、TSV（词语<TAB>全拼<TAB>权重），\n以及 QQ 拼音导出的词库文件（如 QQPinyin_xxxx.txt）。", kTitle, MB_OK | MB_ICONWARNING);
         return;
     }
     // 去重（同词同音取较大权重）
@@ -649,7 +813,8 @@ static void DoImport(HWND hwnd) {
     for (const auto& e : entries) {
         std::wstring key = e.word + L"\t" + e.letters;
         auto it = uniq.find(key);
-        if (it == uniq.end() || it->second.weight < e.weight) uniq[key] = e;
+        if (it == uniq.end() || it->second.weight < e.weight ||
+            (it->second.weight == e.weight && it->second.freq < e.freq)) uniq[key] = e;
     }
     std::vector<DictEntry> merged;
     for (const auto& kv : uniq) merged.push_back(kv.second);
@@ -680,7 +845,7 @@ static void DoUpdateFeed(HWND hwnd) {
         if (g_wbStatus) SetText(g_wbStatus, buf);
         return;
     }
-    auto entries = ParseWordbook(ReadFileW(feedLocal));
+    auto entries = ParseAnyWordbook(ReadFileW(feedLocal));
     if (entries.empty()) {
         if (g_wbStatus) SetText(g_wbStatus, L"下载成功但解析到 0 条（期望格式：词语<TAB>全拼<TAB>权重）。");
         return;
@@ -718,22 +883,32 @@ static void BuildPages() {
     Btn(L"全部开启", IDC_ALL_ON, 38, 238, 100, 30, 0);
     Btn(L"仅平翘舌（zh/ch/sh）", IDC_ONLY_ZH, 146, 238, 190, 30, 0);
     Btn(L"全部关闭", IDC_ALL_OFF, 344, 238, 100, 30, 0);
-    Lbl(L"输入选项", 34, 286, 200, 22, 0);
-    g_lm = Chk(L"上下文语言模型：整句按词搭配选词，长句更通顺（需要 dict\\bigram.bin）", IDC_LM, 38, 314, 600, 0);
-    g_abbrev = Chk(L"简拼：nh → 你好（每个字只打首字母）", IDC_ABBREV, 38, 344, 460, 0);
-    g_prefix = Chk(L"渐进补全：没打完拼音也先出候选（nih → 你好）", IDC_PREFIX, 38, 374, 480, 0);
-    g_assoc = Chk(L"智能联想：上屏后预测下一个词（1-9 选择，可链式连续联想，需要 bigram.bin）", IDC_ASSOC, 38, 404, 600, 0);
-    Lbl(L"每页候选数：", 38, 444, 110, 24, 0);
-    g_pageSize = Cmb(IDC_PAGESIZE, 152, 440, 80, 0);
+    Lbl(L"输入选项", 34, 282, 200, 22, 0);
+    g_lm = Chk(L"上下文语言模型：整句按词搭配选词，长句更通顺（需要 dict\\bigram.bin）", IDC_LM, 38, 308, 600, 0);
+    g_abbrev = Chk(L"简拼：nh → 你好（每个字只打首字母）", IDC_ABBREV, 38, 336, 460, 0);
+    g_prefix = Chk(L"渐进补全：没打完拼音也先出候选（nih → 你好）", IDC_PREFIX, 38, 364, 480, 0);
+    g_assoc = Chk(L"智能联想：上屏后预测下一个词（1-9 选择，可链式连续联想，需要 bigram.bin）", IDC_ASSOC, 38, 392, 600, 0);
+    // v3.1：上下文预测（联想）参数可调
+    Lbl(L"联想条数", 38, 428, 70, 22, 0);
+    g_assocCount = Cmb(IDC_ASSOC_COUNT, 112, 424, 60, 0);
+    for (int v : kAssocCounts) { wchar_t b[8]; wsprintfW(b, L"%d", v); SendMessageW(g_assocCount, CB_ADDSTRING, 0, (LPARAM)b); }
+    Lbl(L"最低概率", 192, 428, 70, 22, 0);
+    g_assocMinProb = Edt(IDC_ASSOC_MINPROB, L"", 266, 424, 80, 24, 0);
+    Lbl(L"最短词长", 366, 428, 70, 22, 0);
+    g_assocMinLen = Cmb(IDC_ASSOC_MINLEN, 440, 424, 60, 0);
+    for (int v : kAssocMinLens) { wchar_t b[8]; wsprintfW(b, L"%d", v); SendMessageW(g_assocMinLen, CB_ADDSTRING, 0, (LPARAM)b); }
+    Lbl(L"最低概率：0.0001~0.5（越小联想越多；常用 0.0025）；最短词长：1~4 字", 112, 448, 450, 20, 0);
+    Lbl(L"每页候选数：", 38, 478, 110, 24, 0);
+    g_pageSize = Cmb(IDC_PAGESIZE, 152, 474, 80, 0);
     for (int v : kPageSizes) {
         wchar_t b[8];
         wsprintfW(b, L"%d", v);
         SendMessageW(g_pageSize, CB_ADDSTRING, 0, (LPARAM)b);
     }
-    Lbl(L"小提示：候选框字体/配色/圆角/透明度在「外观」页；词库导入导出与热梗更新在「词库」页。", 38, 486, 600, 40, 0);
+    Lbl(L"小提示：候选框字体/配色/圆角/透明度在「外观」页；词库导入导出与热梗更新在「词库」页。", 38, 504, 600, 22, 0);
 
     // ===== 页 1：外观 DIY =====
-    Lbl(L"候选框外观 · 字体 / 配色 / 圆角 / 间距 / 透明度全部可 DIY（下次按键生效）", 34, 50, 620, 22, 1);
+    Lbl(L"候选框外观 · 字体 / 配色 / 圆角 / 间距 / 透明度全部可 DIY（保存后下一次按键生效）", 34, 50, 620, 22, 1);
     Lbl(L"预设主题", 34, 86, 80, 22, 1);
     HWND preset = Cmb(IDC_UI_PRESET, 124, 82, 150, 1);
     for (const auto& t : kThemes) SendMessageW(preset, CB_ADDSTRING, 0, (LPARAM)t.name);
@@ -798,7 +973,7 @@ static void BuildPages() {
     Lbl(L"用户词库 = 自学习选词权重 + 自造词 + 导入词 + 热梗词，保存在 %APPDATA%\\XuyuanIME\\user_dict.tsv", 34, 50, 640, 22, 2);
     g_wbInfo = Make(L"STATIC", L"", SS_LEFT, 34, 78, 630, 44, IDC_WB_INFO, 2);
     Btn(L"导出词库 (.zip / .md)…", IDC_WB_EXPORT, 34, 128, 190, 32, 2);
-    Btn(L"导入词库 (.zip / .md / .txt)…", IDC_WB_IMPORT, 234, 128, 230, 32, 2);
+    Btn(L"导入词库 (.zip/.md/.txt/QQ拼音)…", IDC_WB_IMPORT, 234, 128, 250, 32, 2);
     Btn(L"打开用户词库", IDC_WB_OPEN, 474, 128, 130, 32, 2);
     Btn(L"清空用户词库", IDC_WB_CLEAR, 34, 168, 150, 32, 2);
     Btn(L"打开数据目录", IDC_WB_OPENDIR, 194, 168, 130, 32, 2);
@@ -817,36 +992,49 @@ static void BuildPages() {
         34, 374, 640, 120, 2);
 
     // ===== 页 3：语音 =====
-    Lbl(L"语音条配置（config.ini）：热键 / 上屏方式 / 断句 / 模型目录；保存后托盘退出重开 XuyuanIME.exe 生效", 34, 50, 640, 22, 3);
+    Lbl(L"语音条配置（config.ini）：热键 / 标点 / 热词 / 学习；标点与学习开关保存即热重载，热键与热词偏置需重开 XuyuanIME.exe", 34, 50, 640, 22, 3);
     LblR(L"点按说话热键", 34, 88, 96, 22, 3);
     Edt(IDC_V_POINTKEY, L"", 136, 84, 130, 24, 3);
     LblR(L"持续监听热键", 300, 88, 96, 22, 3);
     Edt(IDC_V_CONTKEY, L"", 402, 84, 130, 24, 3);
-    LblR(L"识别线程数", 34, 120, 96, 22, 3);
-    HWND th = Cmb(IDC_V_THREADS, 136, 116, 70, 3);
+    LblR(L"按住说话热键", 34, 120, 96, 22, 3);
+    Edt(IDC_V_HOLDKEY, L"", 136, 116, 130, 24, 3);
+    LblR(L"识别线程数", 300, 120, 96, 22, 3);
+    HWND th = Cmb(IDC_V_THREADS, 402, 116, 70, 3);
     SendMessageW(th, CB_ADDSTRING, 0, (LPARAM)L"1");
     SendMessageW(th, CB_ADDSTRING, 0, (LPARAM)L"2");
     SendMessageW(th, CB_ADDSTRING, 0, (LPARAM)L"3");
     SendMessageW(th, CB_ADDSTRING, 0, (LPARAM)L"4");
-    LblR(L"上屏方式", 300, 120, 96, 22, 3);
-    HWND pm = Cmb(IDC_V_PASTE, 402, 116, 190, 3);
+    LblR(L"上屏方式", 34, 152, 96, 22, 3);
+    HWND pm = Cmb(IDC_V_PASTE, 136, 148, 190, 3);
     SendMessageW(pm, CB_ADDSTRING, 0, (LPARAM)L"直接键入（SendInput，推荐）");
     SendMessageW(pm, CB_ADDSTRING, 0, (LPARAM)L"剪贴板粘贴（部分老程序兼容）");
-    Chk(L"句末自动补「。」", IDC_V_AUTOPUNCT, 38, 154, 180, 3);
-    Chk(L"上屏后追加空格", IDC_V_SPACE, 300, 154, 180, 3);
-    LblR(L"断句静音(秒)", 34, 192, 96, 22, 3);
-    Edt(IDC_V_SILENCE, L"", 136, 188, 70, 24, 3);
-    LblR(L"录音设备索引", 300, 192, 96, 22, 3);
-    Edt(IDC_V_DEVICE, L"", 402, 188, 70, 24, 3);
-    Chk(L"拦截 Win+H：按 Win+H（或触摸键盘麦克风若发送 Win+H）时，直接打开许愿语音条", IDC_V_WINH, 38, 226, 620, 3);
-    LblR(L"语音模型目录", 34, 264, 96, 22, 3);
-    Edt(IDC_V_MODELDIR, L"", 136, 260, 360, 24, 3);
-    Btn(L"浏览…", IDC_V_BROWSE, 506, 258, 70, 28, 3);
-    Lbl(L"· 默认模型：sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30（本地离线流式中文识别，16k 单声道）。\r\n"
-        L"· 换模型：把任意 sherpa-onnx 流式模型文件夹放进语音条目录的 models\\ 下，这里填文件夹名（如 models\\你的模型），\r\n"
-        L"  再到「高级」页核对 encoder / decoder / joiner / tokens 四个文件名。\r\n"
-        L"· 录音设备索引 -1 = 系统默认麦克风；填 0/1/2… 可指定具体设备（语音条日志会列出可用设备）。",
-        34, 302, 640, 110, 3);
+    LblR(L"断句静音(秒)", 300, 152, 96, 22, 3);
+    Edt(IDC_V_SILENCE, L"", 402, 148, 70, 24, 3);
+    LblR(L"标点风格", 34, 184, 96, 22, 3);
+    HWND pcm = Cmb(IDC_V_PUNCTMODE, 136, 180, 190, 3);
+    SendMessageW(pcm, CB_ADDSTRING, 0, (LPARAM)L"完整标点（，。？！、）");
+    SendMessageW(pcm, CB_ADDSTRING, 0, (LPARAM)L"仅句末标点");
+    SendMessageW(pcm, CB_ADDSTRING, 0, (LPARAM)L"空格代替标点");
+    SendMessageW(pcm, CB_ADDSTRING, 0, (LPARAM)L"不自动标点");
+    LblR(L"录音设备索引", 300, 184, 96, 22, 3);
+    Edt(IDC_V_DEVICE, L"", 402, 180, 70, 24, 3);
+    Chk(L"热词偏置（识别前加权 hotwords.txt + 学习词库）", IDC_V_HOTWORD_BIAS, 38, 212, 300, 3);
+    Chk(L"纠错学习回流用户词库", IDC_V_LEARN, 350, 212, 300, 3);
+    LblR(L"记住改词热键", 34, 248, 96, 22, 3);
+    Edt(IDC_V_LEARNKEY, L"", 136, 244, 130, 24, 3);
+    Lbl(L"选中改好的词按此热键，对比上次上屏自动提取新词", 278, 247, 360, 20, 3);
+    Chk(L"拦截 Win+H：按 Win+H（或触摸键盘麦克风若发送 Win+H）时，直接打开许愿语音条", IDC_V_WINH, 38, 276, 620, 3);
+    LblR(L"语音模型目录", 34, 312, 96, 22, 3);
+    Edt(IDC_V_MODELDIR, L"", 136, 308, 360, 24, 3);
+    Btn(L"浏览…", IDC_V_BROWSE, 506, 306, 70, 28, 3);
+    Lbl(L"· 标点风格：完整（，。？！、） / 仅句末 / 空格代替 / 不自动标点；保存后语音条自动热重载。\r\n"
+        L"· 按住说话：默认右 Alt，按住说话、松开上屏；填 off 关闭；按住期间按其他键会自动取消手势。\r\n"
+        L"· 热词偏置：热词替换目标 + 纠错学习词库在识别前加权，自动切 modified_beam_search；重开语音条生效。\r\n"
+        L"· 纠错学习：把语音上屏的词改对并选中，按「记住改词热键」写入 %APPDATA%\\XuyuanIME\\learned_hotwords.txt。\r\n"
+        L"· 默认模型：sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30（本地离线流式中文识别，16k 单声道）。\r\n"
+        L"· 录音设备索引 -1 = 系统默认麦克风；填 0/1/2… 指定设备（语音条日志列出可用设备）。",
+        34, 350, 640, 160, 3);
 
     // ===== 页 4：高级（专业用户接口）=====
     Lbl(L"专业用户接口：引擎参数 → settings.ini；语音 / ASR 参数 → config.ini（也可直接手改文件）", 34, 50, 640, 22, 4);
@@ -916,7 +1104,18 @@ static void BuildPages() {
         if (!cl.empty()) break;
     }
     if (cl.empty()) {
-        cl = L"# 更新记录\r\n\r\n## v3.0.0（2026-12-23）「许愿成真」\r\n"
+        cl = L"# 更新记录\r\n\r\n## v3.2.0（2026-12-31）「会断句 · 会记词」\r\n"
+             L"- 语音标点判定引擎：完整标点（，。？！、）/ 仅句末 / 空格代替 / 不自动标点 四档可调\r\n"
+             L"- 按住说话：默认右 Alt，按住说话、松开上屏，可改键或关闭；与另一键组合时自动取消手势\r\n"
+             L"- 识别前热词偏置：hotwords.txt + 纠错学习词库加权（自动 modified_beam_search）\r\n"
+             L"- 人机共驾：改对语音上屏的词并选中，按 Ctrl+Alt+L 记入用户词库\r\n"
+             L"\r\n## v3.1.0（2026-12-23）「更懂习惯」\r\n"
+             L"- 状态栏只在许愿输入法被选中时显示；联想候选框点外部即收起\r\n"
+             L"- 联想（上下文预测）参数可调：条数 / 最低概率 / 最短词长\r\n"
+             L"- 设置→外观里的语音条外观保存即生效（无需重启语音条）\r\n"
+             L"- 兼容导入 QQ 拼音导出词库（UTF-16LE 自动识别 + 隔音信息 + 词频换算）\r\n"
+             L"- Shift+字母 直接输出大写英文\r\n"
+             L"\r\n## v3.0.0（2026-12-23）「许愿成真」\r\n"
              L"- 正式更名「许愿输入法 / XuyuanIME」\r\n"
              L"- 新增智能联想：上屏后按 bigram 预测下一个词，1-9 选词可链式联想\r\n"
              L"- 新增外观 DIY：候选框与语音条的字体、字号、配色、圆角、间距、透明度可调，内置 5 套候选主题 + 3 套语音条主题\r\n"
@@ -989,6 +1188,16 @@ static void LoadIntoUi() {
     int ps = ReadIniInt(ini, L"general", L"page_size", 5);
     int psi = ComboIndexForInt(g_pageSize, kPageSizes, 3, ps);
     SendMessageW(g_pageSize, CB_SETCURSEL, (WPARAM)(psi < 0 ? 0 : psi), 0);
+    // v3.1：联想（上下文预测）参数
+    {
+        int ac = ReadIniInt(ini, L"general", L"assoc_count", 9);
+        int aci = ComboIndexForInt(g_assocCount, kAssocCounts, 7, ac);
+        SendMessageW(g_assocCount, CB_SETCURSEL, (WPARAM)(aci < 0 ? 6 : aci), 0);
+        SetText(g_assocMinProb, ReadIniStr(ini, L"general", L"assoc_min_prob", L"0.0025"));
+        int ml = ReadIniInt(ini, L"general", L"assoc_min_len", 2);
+        int mli = ComboIndexForInt(g_assocMinLen, kAssocMinLens, 4, ml);
+        SendMessageW(g_assocMinLen, CB_SETCURSEL, (WPARAM)(mli < 0 ? 1 : mli), 0);
+    }
 
     // 外观
     int fs = ReadIniInt(ini, L"ui", L"font_size", ReadIniInt(ini, L"general", L"font_size", 20));
@@ -1037,7 +1246,21 @@ static void LoadIntoUi() {
     SendMessageW(GetDlgItem(g_hwnd, IDC_V_THREADS), CB_SETCURSEL, (WPARAM)(th - 1), 0);
     std::wstring pmm = ReadIniStr(vinc, L"general", L"paste_mode", L"sendinput");
     SendMessageW(GetDlgItem(g_hwnd, IDC_V_PASTE), CB_SETCURSEL, pmm == L"clipboard" ? 1 : 0, 0);
-    SendMessageW(GetDlgItem(g_hwnd, IDC_V_AUTOPUNCT), BM_SETCHECK, ReadIniInt(vinc, L"general", L"auto_punct", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
+    // v3.2：标点风格（punct_mode；旧配置只有 auto_punct=1/0 时映射为 完整/不自动标点）
+    {
+        std::wstring pmode = ReadIniStr(vinc, L"general", L"punct_mode", L"");
+        int pidx = 0;
+        if (pmode == L"sentence") pidx = 1;
+        else if (pmode == L"space") pidx = 2;
+        else if (pmode == L"off") pidx = 3;
+        else if (pmode == L"full") pidx = 0;
+        else pidx = ReadIniInt(vinc, L"general", L"auto_punct", 1) ? 0 : 3;
+        SendMessageW(GetDlgItem(g_hwnd, IDC_V_PUNCTMODE), CB_SETCURSEL, (WPARAM)pidx, 0);
+    }
+    SetText(GetDlgItem(g_hwnd, IDC_V_HOLDKEY), ReadIniStr(vinc, L"general", L"hold_hotkey", L"RAlt"));
+    SetText(GetDlgItem(g_hwnd, IDC_V_LEARNKEY), ReadIniStr(vinc, L"general", L"learn_hotkey", L"Ctrl+Alt+L"));
+    SendMessageW(GetDlgItem(g_hwnd, IDC_V_HOTWORD_BIAS), BM_SETCHECK, ReadIniInt(vinc, L"asr", L"hotwords_bias", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(GetDlgItem(g_hwnd, IDC_V_LEARN), BM_SETCHECK, ReadIniInt(vinc, L"general", L"learn_corrections", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(g_hwnd, IDC_V_SPACE), BM_SETCHECK, ReadIniInt(vinc, L"general", L"append_space", 0) ? BST_CHECKED : BST_UNCHECKED, 0);
     SetText(GetDlgItem(g_hwnd, IDC_V_SILENCE), ReadIniStr(vinc, L"general", L"endpoint_silence", L"0.8"));
     wsprintfW(b, L"%d", ReadIniInt(vinc, L"general", L"input_device", -1));
@@ -1079,6 +1302,16 @@ static void SaveAll() {
     WriteIniInt(ini, L"general", L"assoc", IsChecked(g_assoc) ? 1 : 0);
     int pagesize = ComboInt(g_pageSize, kPageSizes, 3, 5);
     WriteIniInt(ini, L"general", L"page_size", pagesize);
+    // v3.1：联想（上下文预测）参数
+    WriteIniInt(ini, L"general", L"assoc_count", ComboInt(g_assocCount, kAssocCounts, 7, 9));
+    {
+        double mp = ClampDouble(GetText(g_assocMinProb), 0.0025, 0.0001, 0.5);
+        wchar_t mb[32];
+        _snwprintf(mb, 31, L"%g", mp);
+        mb[31] = 0;
+        WriteIniStr(ini, L"general", L"assoc_min_prob", mb);
+    }
+    WriteIniInt(ini, L"general", L"assoc_min_len", ComboInt(g_assocMinLen, kAssocMinLens, 4, 2));
     int maxCands = ClampInt(GetText(GetDlgItem(g_hwnd, IDC_A_MAXCANDS)), 60, 10, 60);
     WriteIniInt(ini, L"general", L"max_cands", maxCands);
     double lam = ClampDouble(GetText(GetDlgItem(g_hwnd, IDC_A_LAMBDA)), 0.8, 0.05, 0.99);
@@ -1122,7 +1355,25 @@ static void SaveAll() {
     WriteIniInt(vinc, L"general", L"threads", th < 0 ? 2 : th + 1);
     int pm = (int)SendMessageW(GetDlgItem(g_hwnd, IDC_V_PASTE), CB_GETCURSEL, 0, 0);
     WriteIniStr(vinc, L"general", L"paste_mode", pm == 1 ? L"clipboard" : L"sendinput");
-    WriteIniInt(vinc, L"general", L"auto_punct", IsChecked(GetDlgItem(g_hwnd, IDC_V_AUTOPUNCT)) ? 1 : 0);
+    {
+        int pidx = (int)SendMessageW(GetDlgItem(g_hwnd, IDC_V_PUNCTMODE), CB_GETCURSEL, 0, 0);
+        if (pidx < 0 || pidx > 3) pidx = 0;
+        static const wchar_t* kPunctNames[4] = { L"full", L"sentence", L"space", L"off" };
+        WriteIniStr(vinc, L"general", L"punct_mode", kPunctNames[pidx]);
+        WriteIniInt(vinc, L"general", L"auto_punct", pidx <= 1 ? 1 : 0);   // 兼容旧版语音条
+    }
+    WriteIniStr(vinc, L"general", L"hold_hotkey", Trim(GetText(GetDlgItem(g_hwnd, IDC_V_HOLDKEY))));
+    {
+        std::wstring lk = Trim(GetText(GetDlgItem(g_hwnd, IDC_V_LEARNKEY)));
+        WriteIniStr(vinc, L"general", L"learn_hotkey", lk);
+    }
+    WriteIniInt(vinc, L"general", L"learn_corrections", IsChecked(GetDlgItem(g_hwnd, IDC_V_LEARN)) ? 1 : 0);
+    WriteIniInt(vinc, L"asr", L"hotwords_bias", IsChecked(GetDlgItem(g_hwnd, IDC_V_HOTWORD_BIAS)) ? 1 : 0);
+    {
+        wchar_t sc[32] = {0};
+        GetPrivateProfileStringW(L"asr", L"hotwords_score", L"", sc, 32, vinc.c_str());
+        if (!sc[0]) WriteIniStr(vinc, L"asr", L"hotwords_score", L"1.5");
+    }
     WriteIniInt(vinc, L"general", L"append_space", IsChecked(GetDlgItem(g_hwnd, IDC_V_SPACE)) ? 1 : 0);
     double sil = ClampDouble(GetText(GetDlgItem(g_hwnd, IDC_V_SILENCE)), 0.8, 0.3, 5.0);
     WriteIniStr(vinc, L"general", L"endpoint_silence", FmtDouble(sil, 2));
@@ -1380,7 +1631,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     ShellExecuteW(hwnd, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                     return 0;
                 }
-            OpenUrl(hwnd, L"https://github.com/HongJintao/VoiceIME/blob/main/CHANGELOG.md");
+            OpenUrl(hwnd, L"https://github.com/HongJintao/XuyuanIME/blob/main/CHANGELOG.md");
             return 0;
         }
         }
@@ -1400,6 +1651,40 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
+    // v3.1：隐藏的 CLI 模式  XuyuanIME-Settings.exe --import <词库文件> [--out <结果文件>]
+    // 不开窗口，直接解析（支持 .md/.tsv/.txt/.zip/QQ 拼音词库）并合并进 user_dict.tsv；退出码 0=成功
+    {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv && argc >= 3 && _wcsicmp(argv[1], L"--import") == 0) {
+            std::wstring file = argv[2];
+            std::wstring outFile;
+            for (int i = 3; i + 1 < argc; ++i) if (_wcsicmp(argv[i], L"--out") == 0) outFile = argv[i + 1];
+            std::wstring text = ReadFileW(file);
+            bool qq = LooksLikeQQPinyin(text);
+            int bad = 0;
+            std::vector<DictEntry> entries = qq ? ParseQQPinyin(text, &bad) : ParseWordbook(text);
+            std::map<std::wstring, DictEntry> uniq;
+            for (const auto& e : entries) {
+                std::wstring key = e.word + L"\t" + e.letters;
+                auto it = uniq.find(key);
+                if (it == uniq.end() || it->second.weight < e.weight ||
+                    (it->second.weight == e.weight && it->second.freq < e.freq)) uniq[key] = e;
+            }
+            std::vector<DictEntry> merged;
+            for (const auto& kv : uniq) merged.push_back(kv.second);
+            int added = 0, updated = 0;
+            if (!merged.empty()) MergeIntoUserDict(merged, &added, &updated);
+            wchar_t msg[512];
+            _snwprintf(msg, 511, L"format=%s parsed=%zu bad=%d added=%d updated=%d total=%d",
+                       qq ? L"qqpinyin" : L"wordbook", merged.size(), bad, added, updated, CountUserEntries());
+            msg[511] = 0;
+            if (!outFile.empty()) WriteFileUtf8(outFile, std::wstring(msg), false);
+            if (argv) LocalFree(argv);
+            return merged.empty() ? 2 : 0;
+        }
+        if (argv) LocalFree(argv);
+    }
     // 高 DPI：Per-Monitor V2（Win10 1703+）；旧系统退回系统级 DPI 感知。
     // 真实 DPI 在窗口创建后（WM_CREATE 里 GetDpiForWindow）再取：无清单进程里 GetDeviceCaps 会受 DPI 虚拟化影响。
     {

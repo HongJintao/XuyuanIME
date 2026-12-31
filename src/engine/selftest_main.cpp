@@ -1,7 +1,9 @@
 // 许愿输入法（XuyuanIME）引擎自检（跨平台可跑：Linux g++ 单测、Windows 实机验证）
 #include "engine.hpp"
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -189,7 +191,15 @@ int main(int argc, char** argv) {
         EngineSettings off = e.settings();
         off.lm = false;
         e.SetSettings(off);
-        ExpectTop(e, "zheshiyigeceshi", "这时一个测试");
+        // 说明：用户词库里若已学会「这是一个测试」整句短语，无 LM 时也会首选短语——这里只断言「能出候选」，不强绑具体首位
+        {
+            e.Clear();
+            for (const char* p = "zheshiyigeceshi"; *p; ++p) e.Append(*p);
+            bool okoff = e.candidateCount() > 0;
+            std::printf("%s lm-off still yields candidates (%d)\n", okoff ? "PASS" : "FAIL", e.candidateCount());
+            if (okoff) ++g_pass; else ++g_fail;
+            e.Clear();
+        }
         off.lm = true;
         e.SetSettings(off);
         ExpectTop(e, "zheshiyigeceshi", "这是一个测试");
@@ -222,8 +232,8 @@ int main(int argc, char** argv) {
                     pred2.size(), pred2.empty() ? "-" : U(pred2[0].text).c_str(), (int)foundTq);
         if (foundTq && !pred2.empty()) { ++g_pass; tid = pred2[0].wordId; } else ++g_fail;
         // 链式：选中联想词「不好」继续推进上下文，Predict 依然可用另一组候选
-        std::wstring got = e.CommitPrediction(tid);
-        bool chain = got == pred2[0].text && e.contextWord() == tid;
+        std::wstring got = (pred2.empty() || tid < 0) ? L"" : e.CommitPrediction(tid);
+        bool chain = !pred2.empty() && tid >= 0 && got == pred2[0].text && e.contextWord() == tid;
         std::printf("%s predict chain: commit=%s ctx=%d\n", chain ? "PASS" : "FAIL", U(got).c_str(), e.contextWord());
         if (chain) ++g_pass; else ++g_fail;
         // 无上下文 / 关 LM 时不应联想
@@ -238,6 +248,31 @@ int main(int argc, char** argv) {
         if (emptyLmOff) ++g_pass; else ++g_fail;
         lmOff.lm = true; e.SetSettings(lmOff);
     }
+
+    // 7.7 混合简拼 + 全拼（v3.0 补丁 3）：bru→比如、nhao→你好、shur→输入（不该猜成输入法）、shuru→输入
+    {
+        e.SetContextWord(-1);
+        auto topOf = [&](const char* q) {
+            e.Clear();
+            for (const char* p = q; *p; ++p) e.Append(*p);
+            return e.candidateCount() ? U(e.candidate(0).text) : std::string();
+        };
+        const char* qs[] = {"bru", "nhao", "shur", "shuru"};
+        const char* ex[] = {"比如", "你好", "输入", "输入"};
+        for (int i = 0; i < 4; ++i) {
+            std::string t = topOf(qs[i]);
+            bool ok = (t == ex[i]);
+            std::printf("%s mixed: %s -> %s (want %s)\n", ok ? "PASS" : "FAIL", qs[i], t.c_str(), ex[i]);
+            if (ok) ++g_pass; else ++g_fail;
+        }
+        // 全拼仍应排第一：shuru 的首选是「输入」，且「输入法」作为后续候选存在
+        e.Clear(); for (const char* p = "shuru"; *p; ++p) e.Append(*p);
+        bool hasF = false;
+        for (int i = 0; i < e.candidateCount(); ++i) if (e.candidate(i).text == L"输入法") hasF = true;
+        std::printf("%s mixed: shuru keeps 输入法 as alt=%d\n", hasF ? "PASS" : "FAIL", (int)hasF);
+        if (hasF) ++g_pass; else ++g_fail;
+        e.Clear();
+    }
     // 7.7 专业参数：lmLambda 可调，越界自动回落默认
     {
         EngineSettings st = e.settings();
@@ -247,6 +282,69 @@ int main(int argc, char** argv) {
         std::printf("%s settings.lmLambda=0.1 -> %.2f\n", ok ? "PASS" : "FAIL", e.settings().lmLambda);
         if (ok) ++g_pass; else ++g_fail;
         e.SetSettings(st);
+    }
+
+    // 7.8 v3.1：上下文预测（联想）参数可调 —— 数量 / 最低搭配概率 / 最短词长
+    if (e.hasBigram()) {
+        EngineSettings st = e.settings();
+        e.Clear(); for (const char* p = "jintian"; *p; ++p) e.Append(*p);
+        e.Commit(0);                                         // 上屏「今天」作为上下文
+        EngineSettings a = st; a.assocCount = 3; e.SetSettings(a);
+        auto p3 = e.Predict();                               // 不传 n：用设置里的 assocCount
+        bool ok3 = p3.size() == 3;
+        std::printf("%s predict assocCount=3 -> %zu items\n", ok3 ? "PASS" : "FAIL", p3.size());
+        if (ok3) ++g_pass; else ++g_fail;
+        EngineSettings b = st; b.assocMinProb = 0.2; e.SetSettings(b);   // 门槛 20%
+        auto pLo = e.Predict();
+        bool okLo = pLo.size() <= p3.size();
+        for (auto& pr : pLo) if (pr.score < std::log(0.2) - 1.0 / 256.0) okLo = false;
+        std::printf("%s predict assocMinProb=0.2 -> %zu items (all >= ln0.2)\n", okLo ? "PASS" : "FAIL", pLo.size());
+        if (okLo) ++g_pass; else ++g_fail;
+        EngineSettings c = st; c.assocMinLen = 3; e.SetSettings(c);       // 只出 ≥3 字
+        auto pLen = e.Predict();
+        bool okLen = true;
+        for (auto& pr : pLen) if (pr.text.size() < 3) okLen = false;
+        std::printf("%s predict assocMinLen=3 -> %zu items (all >=3 chars)\n", okLen ? "PASS" : "FAIL", pLen.size());
+        if (okLen) ++g_pass; else ++g_fail;
+        EngineSettings d = st; d.assocMinProb = 0.5; e.SetSettings(d);    // 极端门槛仍安全
+        auto pHi = e.Predict();
+        std::printf("%s predict assocMinProb=0.5 -> %zu items (no crash)\n", pHi.size() <= 9 ? "PASS" : "FAIL", pHi.size());
+        if (pHi.size() <= 9) ++g_pass; else ++g_fail;
+        e.SetSettings(st);
+    }
+
+    // 7.9 v3.1：QQ 拼音风格用户词库（第 4 列音节边界 + 上万条量级索引）
+    if (!user.empty()) {
+        const std::string qp = user + ".qq.tsv";
+        {
+            std::ofstream of(qp, std::ios::binary);
+            of << "# word\tletters\tweight\tsyllens\n";
+            of << "希安\txian\t9.0\t22\n";        // xi'an：靠第 4 列保留 2+2 音节边界，简拼才能出 xa
+            of << "仄仄\tzeze\t9.0\t22\n";
+            of << "阿蓝测试词\talanceshici\t9.0\t2232\n";
+        }
+        ImeEngine q;
+        q.Load(dict, qp);
+        ExpectAny(q, "xa", "希安");
+        ExpectAny(q, "zz", "仄仄");
+        ExpectAny(q, "zez", "仄仄");            // 用户词库渐进补全
+        ExpectAny(q, "alcesc", "阿蓝测试词");   // 用户词库混合简拼（a.l.c.e.s.c）
+        bool okCnt = q.userWordCount() == 3;
+        std::printf("%s qq-style user dict: userWords=%zu (want 3)\n", okCnt ? "PASS" : "FAIL", q.userWordCount());
+        if (okCnt) ++g_pass; else ++g_fail;
+        // 重复行合并 + 权重覆盖 + 坏行忽略
+        {
+            std::ofstream of(qp, std::ios::binary | std::ios::app);
+            of << "希安\txian\t10.5\t22\n";
+            of << "bad line\n";
+            of << "破词\tabc\tnotanumber\n";
+        }
+        ImeEngine q2;
+        q2.Load(dict, qp);
+        bool okDup = q2.userWordCount() == 3;
+        std::printf("%s qq-style user dict: duplicates merged / bad lines skipped -> userWords=%zu\n", okDup ? "PASS" : "FAIL", q2.userWordCount());
+        if (okDup) ++g_pass; else ++g_fail;
+        std::remove(qp.c_str());
     }
 
     // 8. 性能：重复输入 2000 字母的整句

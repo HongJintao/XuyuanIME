@@ -9,6 +9,7 @@
 #include "../engine/engine.hpp"
 #include "candidate_window.h"
 #include "touch_keyboard.h"
+#include "ime_active.h"
 
 namespace xuyuan {
 
@@ -88,6 +89,7 @@ private:
     int pageSize_ = 5;
     int fontSize_ = 20;
     long long settingsStamp_ = -1;
+    long long userDictStamp_ = -1;   // v3.1：user_dict.tsv 修改时间（导入/编辑后热重载）
 
     ITfThreadMgr* tm_ = nullptr;
     ITfSource* tmSource_ = nullptr;
@@ -108,17 +110,19 @@ private:
     ImeEngine engine_;
     bool engineLoaded_ = false;
     CandidateWindow candWnd_;
+    ImeActiveShm* activeShm_ = nullptr;   // v3.1：输入法激活登记（状态栏据此显隐）
 
     void EnsureEngine();
     void LoadSettings();
     void CheckSettings();
     void SetContext(ITfContext* pic);
     POINT CaretPoint() const;
-    void RequestEdit(int op, const std::wstring& text, ITfContext* pic);
+    bool RequestEdit(int op, const std::wstring& text, ITfContext* pic);
     void ApplyUpdate(ITfContext* pic);
-    void ApplyCommit(ITfContext* pic, const std::wstring& text);
+    bool ApplyCommit(ITfContext* pic, const std::wstring& text);
     void ApplyInsert(ITfContext* pic, const std::wstring& text);
     void CancelComposition(ITfContext* pic);
+    void CommitCompositionOnFocusLoss();   // v3.1：焦点离开/切输入法时像 QQ 拼音一样把当前首选词上屏
     void CommitIndex(ITfContext* pic, int idx);
     void ShowCandidates();
     bool MapPunct(WPARAM vkey, wchar_t out[2], bool advance = false) const;

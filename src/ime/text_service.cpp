@@ -162,6 +162,7 @@ STDMETHODIMP_(ULONG) TextService::Release() {
 // ---------- 激活 / 停用 ----------
 STDMETHODIMP TextService::Activate(ITfThreadMgr* ptim, TfClientId tid) {
     if (!ptim) return E_INVALIDARG;
+    if (activated_) return S_OK;   // v3.1：防重复激活导致重复 AddRef / 重复挂 sink
     tm_ = ptim;
     tm_->AddRef();
     tid_ = tid;
@@ -182,7 +183,10 @@ STDMETHODIMP TextService::Activate(ITfThreadMgr* ptim, TfClientId tid) {
     }
     CandidateWindow::SetClickHandler([](int idx) { if (g_service) g_service->OnCandidateClick(idx); });
     CandidateWindow::SetWheelHandler([](int dir) { if (g_service) g_service->OnWheel(dir); });
+    CandidateWindow::SetDismissHandler([]() { if (g_service) g_service->ClearAssoc(); });
     activated_ = true;
+    if (!activeShm_) activeShm_ = ImeActiveOpen();
+    ImeActiveAdd(activeShm_, GetCurrentProcessId(), GetCurrentThreadId());
     EnsureEngine();
     LogLine("Activate ok");
     return S_OK;
@@ -190,7 +194,7 @@ STDMETHODIMP TextService::Activate(ITfThreadMgr* ptim, TfClientId tid) {
 
 STDMETHODIMP TextService::Deactivate() {
     if (!activated_) return S_OK;
-    if (composing_) CancelComposition(ctx_);
+    CommitCompositionOnFocusLoss();
     if (tm_) {
         ITfKeystrokeMgr* km = nullptr;
         if (SUCCEEDED(tm_->QueryInterface(IID_ITfKeystrokeMgr, (void**)&km)) && km) {
@@ -224,15 +228,18 @@ STDMETHODIMP TextService::Deactivate() {
     kbVisible_ = false;
     CandidateWindow::SetKeyboardRect(false, kbRect_);
     if (ctx_) { ctx_->Release(); ctx_ = nullptr; }
+    ClearAssoc();
     candWnd_.Destroy();
     engine_.SaveUser();
+    ImeActiveRemove(activeShm_, GetCurrentProcessId(), GetCurrentThreadId());
     activated_ = false;
     LogLine("Deactivate");
     return S_OK;
 }
 
 STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* /*pdimPrevFocus*/) {
-    if (composing_) CancelComposition(ctx_);
+    CommitCompositionOnFocusLoss();   // v3.1：半截输入焦点移走时上屏首选词，不再直接消失
+    ClearAssoc();   // v3.1：焦点切换（含点击输入框/换窗口）立即收起联想候选框
     ITfContext* ctx = nullptr;
     if (pdimFocus && SUCCEEDED(pdimFocus->GetTop(&ctx)) && ctx) {
         SetContext(ctx);
@@ -299,6 +306,12 @@ static COLORREF HexColor(const std::wstring& s, COLORREF def) {
     return RGB((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
 }
 
+static std::wstring UserDictPath() {
+    wchar_t appdata[MAX_PATH] = {0};
+    GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
+    return std::wstring(appdata) + L"\\XuyuanIME\\user_dict.tsv";
+}
+
 void TextService::LoadSettings() {
     std::wstring path = SettingsPath();
     EngineSettings st;
@@ -312,6 +325,20 @@ void TextService::LoadSettings() {
         std::wstring lam = IniStrSec(L"general", L"lm_lambda", L"0.8", path);
         st.lmLambda = _wtof(lam.c_str());
         if (!(st.lmLambda >= 0.05 && st.lmLambda <= 0.99)) st.lmLambda = 0.8;
+    }
+    // v3.1：智能联想（上下文预测）参数可调：条数 / 最低概率阈值 / 最短词长
+    {
+        int ac = IniInt(L"assoc_count", 9, path);
+        if (ac < 3) ac = 3; if (ac > 9) ac = 9;
+        st.assocCount = ac;
+        std::wstring mp = IniStrSec(L"general", L"assoc_min_prob", L"0.0025", path);
+        double v = _wtof(mp.c_str());
+        if (v > 0.5 && v <= 50.0) v /= 100.0;   // 兼容写成百分数（如 0.5 = 0.5%）
+        if (!(v >= 0.0001 && v <= 0.5)) v = 0.0025;
+        st.assocMinProb = v;
+        int ml = IniInt(L"assoc_min_len", 2, path);
+        if (ml < 1) ml = 1; if (ml > 4) ml = 4;
+        st.assocMinLen = ml;
     }
     settings_ = st;
     int ps = IniInt(L"page_size", 5, path);
@@ -345,6 +372,18 @@ void TextService::LoadSettings() {
     CandidateWindow::SetPageSize(pageSize_);
     CandidateWindow::SetStyle(cs);
     if (engineLoaded_) engine_.SetSettings(settings_);
+    // v3.1：用户词库文件变了（设置里导入词库 / 导入 QQ 词库 / 手动编辑）→ 热重载，不必重启宿主
+    {
+        std::wstring upath = UserDictPath();
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        long long ustamp = 0;
+        if (GetFileAttributesExW(upath.c_str(), GetFileExInfoStandard, &fad))
+            ustamp = ((long long)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
+        if (ustamp != userDictStamp_) {
+            userDictStamp_ = ustamp;
+            if (engineLoaded_ && ustamp != 0) engine_.ReloadUser(W2U8(upath));
+        }
+    }
 }
 
 // 设置界面保存 settings.ini 后无需重装/重启：每次按键比对文件修改时间，变了就热加载
@@ -364,10 +403,8 @@ void TextService::CheckSettings() {
 void TextService::EnsureEngine() {
     LoadSettings();
     if (engineLoaded_) return;
-    wchar_t appdata[MAX_PATH] = {0};
-    GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
-    std::wstring userPath = std::wstring(appdata) + L"\\XuyuanIME\\user_dict.tsv";
-    CreateDirectoryW((std::wstring(appdata) + L"\\XuyuanIME").c_str(), nullptr);
+    std::wstring userPath = UserDictPath();
+    CreateDirectoryW((userPath.substr(0, userPath.find_last_of(L'\\'))).c_str(), nullptr);
 
     std::wstring dir = GetExeDir();
     std::wstring candidates[] = {
@@ -395,9 +432,9 @@ void TextService::EnsureEngine() {
 }
 
 // ---------- 编辑会话 ----------
-void TextService::RequestEdit(int op, const std::wstring& text, ITfContext* pic) {
+bool TextService::RequestEdit(int op, const std::wstring& text, ITfContext* pic) {
     if (!pic) pic = ctx_;
-    if (!pic) return;
+    if (!pic) return false;
     auto* sess = new CEditSession(this, op, text, pic);
     HRESULT hrSession = S_OK;
     HRESULT hr = pic->RequestEditSession(tid_, sess, TF_ES_SYNC | TF_ES_READWRITE, &hrSession);
@@ -406,7 +443,9 @@ void TextService::RequestEdit(int op, const std::wstring& text, ITfContext* pic)
         char buf[128];
         std::snprintf(buf, sizeof(buf), "RequestEdit op=%d hr=0x%08lx hrSession=0x%08lx", op, (unsigned long)hr, (unsigned long)hrSession);
         LogLine(buf);
+        return false;
     }
+    return true;
 }
 
 static HRESULT InsertAtSelection(ITfContext* ctx, TfEditCookie ec, const std::wstring& text) {
@@ -515,8 +554,8 @@ void TextService::ApplyUpdate(ITfContext* pic) {
     RequestEdit(kOpUpdate, Utf8ToWide(engine_.display()), pic);
 }
 
-void TextService::ApplyCommit(ITfContext* pic, const std::wstring& text) {
-    RequestEdit(kOpCommit, text, pic);
+bool TextService::ApplyCommit(ITfContext* pic, const std::wstring& text) {
+    return RequestEdit(kOpCommit, text, pic);
 }
 
 void TextService::ApplyInsert(ITfContext* pic, const std::wstring& text) {
@@ -530,6 +569,28 @@ void TextService::CancelComposition(ITfContext* pic) {
     engine_.Clear();
     assoc_.clear();
     candWnd_.Hide();
+}
+
+// v3.1：对齐 QQ 拼音习惯——输入到一半焦点移走（点别处 / 切窗口 / 切输入法）时，
+// 把当前组合提交为首选词而不是直接丢掉半截输入。
+void TextService::CommitCompositionOnFocusLoss() {
+    if (!composing_) return;
+    if (ctx_ && composition_) {
+        std::wstring text;
+        if (engine_.candidateCount() > 0) {
+            text = engine_.Commit(0);      // 学习 + 清空引擎组合
+        } else {
+            text = Utf8ToWide(engine_.display());      // 没有候选时原样上屏已敲的拼音
+            engine_.Clear();
+        }
+        composing_ = false;
+        page_ = 0;
+        assoc_.clear();
+        candWnd_.Hide();
+        if (!text.empty() && ApplyCommit(ctx_, text)) return;
+        RequestEdit(kOpCancel, L"", ctx_);  // 提交失败则放弃组合，避免残留
+    }
+    CancelComposition(ctx_);
 }
 
 STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie /*ecWrite*/, ITfComposition* pComposition) {
@@ -602,7 +663,7 @@ void TextService::CommitIndex(ITfContext* pic, int idx) {
 void TextService::StartAssoc(ITfContext* /*pic*/) {
     assoc_.clear();
     if (!assocEnabled_ || !engine_.hasBigram()) return;
-    assoc_ = engine_.Predict(9);
+    assoc_ = engine_.Predict();   // v3.1：用设置里的 assoc_count / assoc_min_prob / assoc_min_len
     if (assoc_.empty()) return;
     ShowAssoc();
 }
@@ -613,13 +674,16 @@ void TextService::ShowAssoc() {
     items.reserve(assoc_.size());
     for (const auto& pr : assoc_) items.push_back(pr.text);
     UpdateKeyboardState();
-    candWnd_.Show(items, 0, 1, false, false, CaretPoint(), GetForegroundWindow());
+    HWND fg = GetForegroundWindow();
+    HWND own = fg ? GetAncestor(fg, GA_ROOT) : nullptr;
+    if (!own) own = fg;
+    candWnd_.Show(items, 0, 1, false, false, CaretPoint(), own, true);   // autoDismiss：点外部即收起
 }
 
 void TextService::ClearAssoc() {
-    if (assoc_.empty()) return;
+    bool had = !assoc_.empty();
     assoc_.clear();
-    if (!composing_) candWnd_.Hide();
+    if (!composing_ && (had || candWnd_.IsVisible())) candWnd_.Hide();
 }
 
 void TextService::CommitAssocIndex(ITfContext* pic, int idx) {
@@ -628,7 +692,7 @@ void TextService::CommitAssocIndex(ITfContext* pic, int idx) {
     std::wstring text = engine_.CommitPrediction(wid);   // 学习 + 上下文推进到该词
     if (text.empty()) { ClearAssoc(); return; }
     ApplyInsert(pic, text);
-    assoc_ = engine_.Predict(9);                         // 继续链式联想
+    assoc_ = engine_.Predict();                          // 继续链式联想（参数来自设置）
     if (assoc_.empty()) candWnd_.Hide();
     else ShowAssoc();
 }
@@ -705,7 +769,11 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM l
         return S_OK;
     }
     if (!chineseMode_) return S_OK;
-    if (k >= 'A' && k <= 'Z') { *pfEaten = TRUE; return S_OK; }
+    if (k >= 'A' && k <= 'Z') {
+        // v3.1：Shift+字母 在非组合态直接放行，输出大写英文（与 QQ 拼音等一致）
+        if (GetKeyState(VK_SHIFT) & 0x8000) return S_OK;
+        *pfEaten = TRUE; return S_OK;
+    }
     wchar_t p[2];
     if (MapPunct(k, p)) *pfEaten = TRUE;
     return S_OK;
@@ -758,6 +826,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPara
     if (!composing_) {
         if (!chineseMode_) return S_OK;
         if (k >= 'A' && k <= 'Z') {
+            if (GetKeyState(VK_SHIFT) & 0x8000) return S_OK;   // v3.1：Shift+字母 → 输出大写英文
             SetContext(pic);
             engine_.Clear();
             engine_.Append((char)tolower((int)k));
