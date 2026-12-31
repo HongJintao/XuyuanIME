@@ -12,7 +12,6 @@
 | pypinyin | 单字拼音音表（构建期工具） | MIT | https://github.com/mozillazg/python-pinyin |
 | 中文 Wikipedia 词频/共现统计 | bigram 语言模型搭配统计粗粒度来源 | CC BY-SA 4.0 | https://zh.wikipedia.org |
 | LCCC 中文口语语料 | bigram 语言模型搭配统计粗粒度来源 | Apache-2.0 | https://github.com/thu-coai/LCCC |
-| rime-ice 雾凇拼音 | 词库运营 / 热梗 feed 思路参考（未直接复制其数据） | GPL-3.0（仅思路借鉴） | https://github.com/iDvel/rime-ice |
 | 年度流行语 / 网络用语公开榜单 | `dicts/hotwords_feed.txt` 词条人工整理与拼音校对 | 事实性词语列表 | 各平台年度榜单公开报道 |
 
 ## 说明

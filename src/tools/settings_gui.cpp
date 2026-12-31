@@ -22,7 +22,7 @@
 #include <cstring>
 
 static const wchar_t* kTitle      = L"许愿输入法 · 设置";
-static const wchar_t* kVersion    = L"3.2.0";
+static const wchar_t* kVersion    = L"3.3.0";
 static const wchar_t* kBuildDate  = L"2026-12-31";
 static const wchar_t* kRepoUrl    = L"https://github.com/HongJintao/XuyuanIME";
 static const wchar_t* kReleasesUrl = L"https://github.com/HongJintao/XuyuanIME/releases";
@@ -64,6 +64,7 @@ enum {
     IDC_V_WINH = 1328, IDC_V_MODELDIR = 1329, IDC_V_BROWSE = 1330,
     IDC_V_PUNCTMODE = 1331, IDC_V_HOLDKEY = 1332, IDC_V_HOTWORD_BIAS = 1333,
     IDC_V_LEARN = 1334, IDC_V_LEARNKEY = 1335,
+    IDC_TOOLS = 1336, IDC_V_LIVE = 1337, IDC_V_CLEANUP = 1338,
 
     // 高级页
     IDC_A_MAXCANDS = 1340, IDC_A_LAMBDA = 1341, IDC_A_DECODE = 1342, IDC_A_PATHS = 1343,
@@ -213,7 +214,7 @@ static bool IsValidUtf8(const std::string& s) {
     }
     return true;
 }
-// v3.1：自动识别编码——UTF-16LE/BE（QQ 拼音导出的词库就是 UTF-16LE BOM）、UTF-8（含无 BOM）、GBK/CP_ACP 兜底
+// v3.1：自动识别编码——UTF-16LE/BE（外部工具导出常为 UTF-16LE BOM）、UTF-8（含无 BOM）、GBK/CP_ACP 兜底
 static std::wstring ReadFileW(const std::wstring& path, size_t maxBytes = 24u << 20) {
     std::string b = ReadFileBytes(path, maxBytes);
     if (b.size() >= 2 && (unsigned char)b[0] == 0xFF && (unsigned char)b[1] == 0xFE) {   // UTF-16LE
@@ -406,11 +407,11 @@ static int ComboIndexForInt(HWND cb, const int* values, int n, int cur) {
 struct DictEntry {
     std::wstring word, letters;
     double weight = 1.5;
-    std::wstring syl;    // v3.1：可选，音节长度数字串（"22" = 两音节各 2 字母；QQ 拼音词库的隔音信息）
+    std::wstring syl;    // v3.1：可选，音节长度数字串（"22" = 两音节各 2 字母；外部词库的隔音信息）
     double freq = 0;     // v3.1：可选，主词典口径的词频（>0 时引擎用它参与打分；0 = 用默认 200）
 };
 
-// v3.1：QQ 拼音导出的词库（UTF-16LE 文本）形如：
+// v3.1：外部工具导出的词库（UTF-16LE 文本）形如：
 //   hao 好 1304, hao 68 h 1236
 //   zuo'zuo'ye 做作业 1, ...
 // 第一列拼音（' 分隔音节），第二列词，第三列词频（后面逗号起是同拼音的其他读法，忽略）
@@ -757,7 +758,7 @@ static void DoImport(HWND hwnd) {
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH * 2;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
-    ofn.lpstrTitle = L"导入词库（.zip / .md / .txt / .tsv，兼容 QQ 拼音导出词库）";
+    ofn.lpstrTitle = L"导入词库（.zip / .md / .txt / .tsv，兼容外部拼音词库）";
     if (!GetOpenFileNameW(&ofn)) return;
     std::wstring path = file;
     std::wstring lower = path;
@@ -805,7 +806,7 @@ static void DoImport(HWND hwnd) {
         entries = ParseAnyWordbook(ReadFileW(path));
     }
     if (entries.empty()) {
-        MessageBoxW(hwnd, L"没有从文件里解析到有效词条。\n支持 Markdown 表格（词语 | 全拼 | 权重）、TSV（词语<TAB>全拼<TAB>权重），\n以及 QQ 拼音导出的词库文件（如 QQPinyin_xxxx.txt）。", kTitle, MB_OK | MB_ICONWARNING);
+        MessageBoxW(hwnd, L"没有从文件里解析到有效词条。\n支持 Markdown 表格（词语 | 全拼 | 权重）、TSV（词语<TAB>全拼<TAB>权重），\n以及外部工具导出的词库文件（UTF-16LE，pinyin 词 词频）。", kTitle, MB_OK | MB_ICONWARNING);
         return;
     }
     // 去重（同词同音取较大权重）
@@ -905,7 +906,8 @@ static void BuildPages() {
         wsprintfW(b, L"%d", v);
         SendMessageW(g_pageSize, CB_ADDSTRING, 0, (LPARAM)b);
     }
-    Lbl(L"小提示：候选框字体/配色/圆角/透明度在「外观」页；词库导入导出与热梗更新在「词库」页。", 38, 504, 600, 22, 0);
+    Chk(L"联想栏小工具：行内计算（如 12+8=）、单位换算（5kg=）、日期时间（rq / sj）、emoji 与标点候选", IDC_TOOLS, 38, 502, 620, 0);
+    Lbl(L"小提示：候选框字体/配色/圆角/透明度在「外观」页；词库导入导出与热梗更新在「词库」页。", 38, 532, 600, 22, 0);
 
     // ===== 页 1：外观 DIY =====
     Lbl(L"候选框外观 · 字体 / 配色 / 圆角 / 间距 / 透明度全部可 DIY（保存后下一次按键生效）", 34, 50, 620, 22, 1);
@@ -973,7 +975,7 @@ static void BuildPages() {
     Lbl(L"用户词库 = 自学习选词权重 + 自造词 + 导入词 + 热梗词，保存在 %APPDATA%\\XuyuanIME\\user_dict.tsv", 34, 50, 640, 22, 2);
     g_wbInfo = Make(L"STATIC", L"", SS_LEFT, 34, 78, 630, 44, IDC_WB_INFO, 2);
     Btn(L"导出词库 (.zip / .md)…", IDC_WB_EXPORT, 34, 128, 190, 32, 2);
-    Btn(L"导入词库 (.zip/.md/.txt/QQ拼音)…", IDC_WB_IMPORT, 234, 128, 250, 32, 2);
+    Btn(L"导入词库 (.zip/.md/.txt/.tsv)…", IDC_WB_IMPORT, 234, 128, 250, 32, 2);
     Btn(L"打开用户词库", IDC_WB_OPEN, 474, 128, 130, 32, 2);
     Btn(L"清空用户词库", IDC_WB_CLEAR, 34, 168, 150, 32, 2);
     Btn(L"打开数据目录", IDC_WB_OPENDIR, 194, 168, 130, 32, 2);
@@ -1025,16 +1027,18 @@ static void BuildPages() {
     Edt(IDC_V_LEARNKEY, L"", 136, 244, 130, 24, 3);
     Lbl(L"选中改好的词按此热键，对比上次上屏自动提取新词", 278, 247, 360, 20, 3);
     Chk(L"拦截 Win+H：按 Win+H（或触摸键盘麦克风若发送 Win+H）时，直接打开许愿语音条", IDC_V_WINH, 38, 276, 620, 3);
-    LblR(L"语音模型目录", 34, 312, 96, 22, 3);
-    Edt(IDC_V_MODELDIR, L"", 136, 308, 360, 24, 3);
-    Btn(L"浏览…", IDC_V_BROWSE, 506, 306, 70, 28, 3);
+    Chk(L"流式上屏：点按说话时边说边出字，收尾自动对账修正", IDC_V_LIVE, 38, 306, 320, 3);
+    Chk(L"口语整理：本地去掉口头语/卡壳重复，支持「不对，改成…」", IDC_V_CLEANUP, 360, 306, 320, 3);
+    LblR(L"语音模型目录", 34, 348, 96, 22, 3);
+    Edt(IDC_V_MODELDIR, L"", 136, 344, 360, 24, 3);
+    Btn(L"浏览…", IDC_V_BROWSE, 506, 342, 70, 28, 3);
     Lbl(L"· 标点风格：完整（，。？！、） / 仅句末 / 空格代替 / 不自动标点；保存后语音条自动热重载。\r\n"
         L"· 按住说话：默认右 Alt，按住说话、松开上屏；填 off 关闭；按住期间按其他键会自动取消手势。\r\n"
         L"· 热词偏置：热词替换目标 + 纠错学习词库在识别前加权，自动切 modified_beam_search；重开语音条生效。\r\n"
         L"· 纠错学习：把语音上屏的词改对并选中，按「记住改词热键」写入 %APPDATA%\\XuyuanIME\\learned_hotwords.txt。\r\n"
         L"· 默认模型：sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30（本地离线流式中文识别，16k 单声道）。\r\n"
         L"· 录音设备索引 -1 = 系统默认麦克风；填 0/1/2… 指定设备（语音条日志列出可用设备）。",
-        34, 350, 640, 160, 3);
+        34, 384, 640, 170, 3);
 
     // ===== 页 4：高级（专业用户接口）=====
     Lbl(L"专业用户接口：引擎参数 → settings.ini；语音 / ASR 参数 → config.ini（也可直接手改文件）", 34, 50, 640, 22, 4);
@@ -1088,7 +1092,7 @@ static void BuildPages() {
            L"引擎：TSF 文本服务 + 自研拼音引擎 + sherpa-onnx 离线语音\r\n"
            L"协议：MIT License（第三方组件与数据来源见 THIRD_PARTY_NOTICES.md）\r\n"
            L"仓库：" + std::wstring(kRepoUrl) + L"\r\n"
-           L"致谢：Rime / rime-ice、sherpa-onnx、Nova 星语";
+           L"致谢：sherpa-onnx 与所有开源贡献者";
     Make(L"STATIC", info, SS_LEFT, 34, 96, 630, 140, IDC_AB_INFO, 5);
     Btn(L"打开 GitHub 仓库", IDC_AB_REPO, 34, 244, 150, 30, 5);
     Btn(L"查看 Releases / 更新", IDC_AB_RELEASES, 194, 244, 170, 30, 5);
@@ -1104,7 +1108,11 @@ static void BuildPages() {
         if (!cl.empty()) break;
     }
     if (cl.empty()) {
-        cl = L"# 更新记录\r\n\r\n## v3.2.0（2026-12-31）「会断句 · 会记词」\r\n"
+        cl = L"# 更新记录\r\n\r\n## v3.3.0（2026-12-31）「会边说边出 · 会整理口语 · 会算数」\r\n"
+             L"- 语音流式上屏：点按说话时只提交跨帧稳定的前缀，收尾与最终文本对账，不一致自动退格修正\r\n"
+             L"- 口语整理：本地规则去掉口头语、卡壳重复，识别「不对，改成…」，默认关闭，可随时还原原文\r\n"
+             L"- 联想栏小工具：行内四则运算 / 百分比、长度重量温度数据时间单位换算、date= / time= / 星期、emoji 与标点拼音候选\r\n"
+             L"\r\n## v3.2.0（2026-12-31）「会断句 · 会记词」\r\n"
              L"- 语音标点判定引擎：完整标点（，。？！、）/ 仅句末 / 空格代替 / 不自动标点 四档可调\r\n"
              L"- 按住说话：默认右 Alt，按住说话、松开上屏，可改键或关闭；与另一键组合时自动取消手势\r\n"
              L"- 识别前热词偏置：hotwords.txt + 纠错学习词库加权（自动 modified_beam_search）\r\n"
@@ -1113,7 +1121,7 @@ static void BuildPages() {
              L"- 状态栏只在许愿输入法被选中时显示；联想候选框点外部即收起\r\n"
              L"- 联想（上下文预测）参数可调：条数 / 最低概率 / 最短词长\r\n"
              L"- 设置→外观里的语音条外观保存即生效（无需重启语音条）\r\n"
-             L"- 兼容导入 QQ 拼音导出词库（UTF-16LE 自动识别 + 隔音信息 + 词频换算）\r\n"
+             L"- 兼容导入外部拼音词库（UTF-16LE 自动识别 + 隔音信息 + 词频换算）\r\n"
              L"- Shift+字母 直接输出大写英文\r\n"
              L"\r\n## v3.0.0（2026-12-23）「许愿成真」\r\n"
              L"- 正式更名「许愿输入法 / XuyuanIME」\r\n"
@@ -1261,6 +1269,9 @@ static void LoadIntoUi() {
     SetText(GetDlgItem(g_hwnd, IDC_V_LEARNKEY), ReadIniStr(vinc, L"general", L"learn_hotkey", L"Ctrl+Alt+L"));
     SendMessageW(GetDlgItem(g_hwnd, IDC_V_HOTWORD_BIAS), BM_SETCHECK, ReadIniInt(vinc, L"asr", L"hotwords_bias", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(g_hwnd, IDC_V_LEARN), BM_SETCHECK, ReadIniInt(vinc, L"general", L"learn_corrections", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(GetDlgItem(g_hwnd, IDC_V_LIVE), BM_SETCHECK, ReadIniInt(vinc, L"general", L"live_commit", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(GetDlgItem(g_hwnd, IDC_V_CLEANUP), BM_SETCHECK, ReadIniInt(vinc, L"general", L"spoken_cleanup", 0) ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(GetDlgItem(g_hwnd, IDC_TOOLS), BM_SETCHECK, ReadIniInt(ini, L"general", L"tools", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(g_hwnd, IDC_V_SPACE), BM_SETCHECK, ReadIniInt(vinc, L"general", L"append_space", 0) ? BST_CHECKED : BST_UNCHECKED, 0);
     SetText(GetDlgItem(g_hwnd, IDC_V_SILENCE), ReadIniStr(vinc, L"general", L"endpoint_silence", L"0.8"));
     wsprintfW(b, L"%d", ReadIniInt(vinc, L"general", L"input_device", -1));
@@ -1368,6 +1379,9 @@ static void SaveAll() {
         WriteIniStr(vinc, L"general", L"learn_hotkey", lk);
     }
     WriteIniInt(vinc, L"general", L"learn_corrections", IsChecked(GetDlgItem(g_hwnd, IDC_V_LEARN)) ? 1 : 0);
+    WriteIniInt(vinc, L"general", L"live_commit", IsChecked(GetDlgItem(g_hwnd, IDC_V_LIVE)) ? 1 : 0);
+    WriteIniInt(vinc, L"general", L"spoken_cleanup", IsChecked(GetDlgItem(g_hwnd, IDC_V_CLEANUP)) ? 1 : 0);
+    WriteIniInt(vinc, L"general", L"tools", IsChecked(GetDlgItem(g_hwnd, IDC_TOOLS)) ? 1 : 0);
     WriteIniInt(vinc, L"asr", L"hotwords_bias", IsChecked(GetDlgItem(g_hwnd, IDC_V_HOTWORD_BIAS)) ? 1 : 0);
     {
         wchar_t sc[32] = {0};
@@ -1652,7 +1666,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     // v3.1：隐藏的 CLI 模式  XuyuanIME-Settings.exe --import <词库文件> [--out <结果文件>]
-    // 不开窗口，直接解析（支持 .md/.tsv/.txt/.zip/QQ 拼音词库）并合并进 user_dict.tsv；退出码 0=成功
+    // 不开窗口，直接解析（支持 .md/.tsv/.txt/.zip/外部拼音词库）并合并进 user_dict.tsv；退出码 0=成功
     {
         int argc = 0;
         LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);

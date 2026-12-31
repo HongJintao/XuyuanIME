@@ -25,9 +25,9 @@
 
 ## 已核实事实 / 决策
 
-- 本地工作区：`/home/user/Doubao/chats/38413266445142053/v2`（**不是 git 仓库**）；GitHub `HongJintao/XuyuanIME` 的 main 原停在 **v3.0.0**，2026-12-31 已同步到 **v3.2.0**。
-- GitHub 更新走 GitHub 连接器 + 临时 Actions workflow（下载同步包解压覆盖并提交；release zip 上传后删除 workflow）。
-- sherpa-onnx v2.0.4 C API 支持 `hotwords_buf / hotwords_score`；热词需要 `modified_beam_search` 才生效；默认中文模型 tokens 为 2002 个（「洪」「涛」等生僻字不在词表，整词跳过并记日志）。
+- 本地工作区：`/home/user/Doubao/chats/38413266445142053/v2`（**不是 git 仓库**）；GitHub `HongJintao/XuyuanIME` 的 main 目前只到 **v3.0.0**（v3.1.0 只在本机 stage，未推上去）。
+- `gh` 未登录；GitHub 更新走 GitHub 连接器（文件读写/提交）+ 临时 Actions workflow（下载本地上传的同步包并提交；大 zip 走 Release 上传后删除 workflow）——沿用 `github-release-binary-hosting` 经验。
+- sherpa-onnx v2.0.4 C API 支持 `SherpaOnnxOnlineRecognizerConfig.hotwords_file/hotwords_buf/hotwords_score`；热词需要 `modified_beam_search` 才生效；默认中文模型 tokens 为 2002 个（部分生僻字如「洪」「涛」不在词表，不可偏置，只能事后替换/学习记录）。
 - 用户偏好：纯本地离线、默认不依赖账号/云；配置全部走 ini；尽量不引入额外运行时依赖。
 
 ## 关键接口 / 数据
@@ -35,7 +35,7 @@
 - `src/voiceime/punct_engine.h`（纯逻辑，无 Win32 依赖）：
   - `PunctMode { Full, Sentence, Space, Off }`、`ParsePunctMode(raw, legacyAutoPunct)`、`PunctModeName()`、`ApplyPunctuationByMode(text, mode)`
 - `src/voiceime/learn_core.h`（纯逻辑）：
-  - `ExtractLearnedTerm(lastEmitted, selection)`（LCS diff 提取新词，单字替换向右扩展最多 3 字）
+  - `ExtractLearnedTerm(lastEmitted, selection)`（LCS diff 提取新词，单字替换向前/后扩展最多 3 字）
   - `CollectHotwordTargets(hotwordsText, learnedText)`（`=>` 右侧 + 学习词库，去重保序上限 200）
   - `BuildHotwordsWide(terms, vocab, &skipped)`（裸 token 空格分隔，每行一词；tokens 缺字整词跳过）
 - `src/voiceime/xuyuan.cpp`：

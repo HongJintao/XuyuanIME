@@ -6,11 +6,11 @@
 ![Offline](https://img.shields.io/badge/离线-零联网-blueviolet)
 ![No Runtime](https://img.shields.io/badge/第三方运行时-不需要-orange)
 
-**不寄宿 Rime / 搜狗 / 微软拼音，也不是什么外挂插件。**  
+**不寄宿第三方输入法内核，也不是什么外挂插件。**  
 VoiceIME 自己就是一个注册进 Windows 的 TSF 文本服务（输入法 DLL），里面塞了一颗纯 C++17 写的拼音引擎和一份 35.7 万词条的二进制词典。  
 解压 → `install.bat` → 按 `Win+空格` 切到「**VoiceIME 自研拼音**」→ 打全拼，出候选。
 
-> v2.0.0 起完全自研；v1 时代"寄宿 Nova/Rime"的旧版留在 [Releases v1.1.0](https://github.com/HongJintao/XuyuanIME/releases/tag/v1.1.0)。
+> v2.0.0 起完全自研；v1 时代依赖第三方内核的旧版留在 [Releases v1.1.0](https://github.com/HongJintao/XuyuanIME/releases/tag/v1.1.0)。
 
 ---
 
@@ -32,18 +32,18 @@ VoiceIME 自己就是一个注册进 Windows 的 TSF 文本服务（输入法 DL
 
 ## 🤔 为什么又造了一个轮子？
 
-第一版 VoiceIME 只是个悬浮语音条，打字靠内置的 Nova 星语（Rime 内核 + GPT-2 选词）。装一次输入法要 160 MB 的别人家的安装器，
+第一版 VoiceIME 只是个悬浮语音条，打字依赖内置的第三方输入法内核。装一次输入法要 160 MB 的别人家的安装器，
 用户吐槽得很准：**这不就是套在别人输入法上的外挂插件吗？**
 
 于是推倒重来，做成了一个"和别人平起平坐"的真输入法：
 
 | | 以前（v1） | 现在（v2.0.0） |
 |---|---|---|
-| 输入法本体 | Nova 星语（Rime 内核），别人的 | **自研 TSF DLL** `VoiceIME-IME.dll`，自己的 |
-| 选词引擎 | Rime + 本地 GPT-2 | **自研 C++17 拼音引擎**（DP 整句解码 + 用户词自学习） |
-| 词库 | Rime 自带 | **自研词典** `dictionary.bin`：7.25 MB · 357,813 词条 · 409 音节 |
-| 安装 | 跑 Nova 安装向导 | **一个 `install.bat`**，不用再装任何输入法 |
-| 系统里叫什么 | Nova 星语 | **VoiceIME 自研拼音** |
+| 输入法本体 | 第三方输入法内核 | **自研 TSF DLL** `VoiceIME-IME.dll`，自己的 |
+| 选词引擎 | 第三方内核 + 本地 GPT-2 | **自研 C++17 拼音引擎**（DP 整句解码 + 用户词自学习） |
+| 词库 | 第三方内核自带 | **自研词典** `dictionary.bin`：7.25 MB · 357,813 词条 · 409 音节 |
+| 安装 | 跑第三方安装向导 | **一个 `install.bat`**，不用再装任何输入法 |
+| 系统里叫什么 | 第三方内核名称 | **VoiceIME 自研拼音** |
 
 语音条（`VoiceIME.exe`，sherpa-onnx 流式 Zipformer int8，纯本地）作为可选组件一起打包，不互相依赖。
 

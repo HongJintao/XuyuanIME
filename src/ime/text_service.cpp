@@ -1,5 +1,6 @@
 // XuyuanIME 自研 TSF 文本服务实现
 #include "text_service.h"
+#include "tool_candidates.h"   // v3.3 P1-3：联想栏小工具（计算/单位/日期/emoji/标点）
 #include "guids.h"
 #include <oleauto.h>    // SysAllocString
 #include <algorithm>
@@ -183,7 +184,7 @@ STDMETHODIMP TextService::Activate(ITfThreadMgr* ptim, TfClientId tid) {
     }
     CandidateWindow::SetClickHandler([](int idx) { if (g_service) g_service->OnCandidateClick(idx); });
     CandidateWindow::SetWheelHandler([](int dir) { if (g_service) g_service->OnWheel(dir); });
-    CandidateWindow::SetDismissHandler([]() { if (g_service) g_service->ClearAssoc(); });
+    CandidateWindow::SetDismissHandler([]() { if (g_service) { g_service->ClearAssoc(); g_service->ClearToolExpr(); } });
     activated_ = true;
     if (!activeShm_) activeShm_ = ImeActiveOpen();
     ImeActiveAdd(activeShm_, GetCurrentProcessId(), GetCurrentThreadId());
@@ -348,6 +349,7 @@ void TextService::LoadSettings() {
     if (fs < 12 || fs > 40) fs = 20;
     fontSize_ = fs;
     assocEnabled_ = IniInt(L"assoc", 1, path) != 0;   // 智能联想（上屏后预测下一个词）
+    toolsEnabled_ = IniInt(L"tools", 1, path) != 0;   // v3.3：联想栏小工具（计算/单位/日期/emoji/标点）
     chineseMode_ = IniInt(L"chinese", 1, path) != 0;  // 中/英模式（状态栏与 Shift 单击共享）
     punctChinese_ = IniInt(L"punct_cn", 1, path) != 0; // 中文标点 / 英文标点（状态栏共享）
 
@@ -547,6 +549,56 @@ void TextService::DoEdit(int op, const std::wstring& text, ITfContext* ctx, TfEd
         }
         break;
     }
+    case kOpToolEval: {   // v3.3 P1-3：读取光标前文本（含刚打出的 '='），本地求值显示候选
+        if (!ctx || !toolsEnabled_) return;
+        TF_SELECTION sel{};
+        ULONG fetched = 0;
+        if (FAILED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) || fetched == 0 || !sel.range) return;
+        ITfRange* back = nullptr;
+        if (SUCCEEDED(sel.range->Clone(&back)) && back) {
+            LONG shifted = 0;
+            if (SUCCEEDED(back->ShiftStart(ec, -96, &shifted, nullptr)) && shifted != 0) {
+                wchar_t buf[256] = {0};
+                ULONG got = 0;
+                if (SUCCEEDED(back->GetText(ec, 0, buf, 255, &got)) && got > 0) {
+                    std::wstring before(buf, got);
+                    before.push_back(L'=');   // OnKeyDown 在宿主插入该键之前触发：读到的文本里补上 '='
+                    int consumed = 0;
+                    SYSTEMTIME now;
+                    GetLocalTime(&now);
+                    std::vector<std::wstring> res;
+                    if (xuyuan::ToolEvaluateBeforeCaret(before, now, res, consumed) && !res.empty()) {
+                        exprTools_ = res;
+                        exprReplaceChars_ = consumed;
+                        toolExprActive_ = true;
+                    }
+                }
+            }
+            back->Release();
+        }
+        sel.range->Release();
+        break;
+    }
+    case kOpToolReplace: {   // v3.3 P1-3：接受小工具候选——把光标前表达式替换为结果
+        if (!ctx || !toolsEnabled_) return;
+        TF_SELECTION sel{};
+        ULONG fetched = 0;
+        if (FAILED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) || fetched == 0 || !sel.range) return;
+        ITfRange* back = nullptr;
+        if (SUCCEEDED(sel.range->Clone(&back)) && back) {
+            LONG shifted = 0;
+            if (SUCCEEDED(back->ShiftStart(ec, -(LONG)exprReplaceChars_, &shifted, nullptr)) && shifted == -(LONG)exprReplaceChars_) {
+                back->SetText(ec, 0, text.c_str(), (LONG)text.size());
+                back->Collapse(ec, TF_ANCHOR_END);
+                TF_SELECTION ns{};
+                ns.range = back;
+                ctx->SetSelection(ec, 1, &ns);
+            }
+            back->Release();
+        }
+        sel.range->Release();
+        break;
+    }
     }
 }
 
@@ -568,10 +620,13 @@ void TextService::CancelComposition(ITfContext* pic) {
     page_ = 0;
     engine_.Clear();
     assoc_.clear();
+    pinyinTools_.clear();
+    toolExprActive_ = false;
+    exprTools_.clear();
     candWnd_.Hide();
 }
 
-// v3.1：对齐 QQ 拼音习惯——输入到一半焦点移走（点别处 / 切窗口 / 切输入法）时，
+// v3.1：输入到一半焦点移走（点别处 / 切窗口 / 切输入法）时，
 // 把当前组合提交为首选词而不是直接丢掉半截输入。
 void TextService::CommitCompositionOnFocusLoss() {
     if (!composing_) return;
@@ -586,6 +641,7 @@ void TextService::CommitCompositionOnFocusLoss() {
         composing_ = false;
         page_ = 0;
         assoc_.clear();
+        pinyinTools_.clear();
         candWnd_.Hide();
         if (!text.empty() && ApplyCommit(ctx_, text)) return;
         RequestEdit(kOpCancel, L"", ctx_);  // 提交失败则放弃组合，避免残留
@@ -600,6 +656,7 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie /*ecWrite*/, ITfC
         composing_ = false;
         page_ = 0;
         engine_.Clear();
+        pinyinTools_.clear();
         candWnd_.Hide();
     }
     return S_OK;
@@ -611,7 +668,7 @@ POINT TextService::CaretPoint() const {
     GUITHREADINFO gti{};
     gti.cbSize = sizeof(gti);
     if (GetGUIThreadInfo(0, &gti) && gti.hwndActive) {
-        // 校验 rcCaret：Chromium/Electron 类宿主（豆包、VS Code、浏览器等）不向 TSF 暴露 caret，
+        // 校验 rcCaret：Chromium/Electron 类宿主（如 VS Code、浏览器等）不向 TSF 暴露 caret，
         // rcCaret 全为 0。若直接采用会把候选窗钉在窗口左上角，必须走兜底。
         const RECT rc = gti.rcCaret;
         if (!IsRectEmpty(&rc) && (rc.left != 0 || rc.top != 0 || rc.right != 0 || rc.bottom != 0)) {
@@ -633,15 +690,35 @@ POINT TextService::CaretPoint() const {
     return pt;
 }
 
+int TextService::TotalCandidates() const {
+    return (int)pinyinTools_.size() + engine_.candidateCount();
+}
+
+std::wstring TextService::CombinedCandidate(int idx) const {
+    int tc = (int)pinyinTools_.size();
+    if (idx < 0) return L"";
+    if (idx < tc) return pinyinTools_[(size_t)idx];
+    int ei = idx - tc;
+    if (ei < engine_.candidateCount()) return engine_.candidate(ei).text;
+    return L"";
+}
+
 void TextService::ShowCandidates() {
-    int total = engine_.candidateCount();
+    if (composing_ && toolsEnabled_) {
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        pinyinTools_ = xuyuan::ToolCandidatesForPinyin(Utf8ToWide(engine_.display()), now);
+    } else {
+        pinyinTools_.clear();
+    }
+    int total = TotalCandidates();
     if (total == 0) { candWnd_.Hide(); return; }
     int pageCount = (total + pageSize_ - 1) / pageSize_;
     if (page_ >= pageCount) page_ = pageCount - 1;
     if (page_ < 0) page_ = 0;
     std::vector<std::wstring> items;
     for (int i = page_ * pageSize_; i < total && i < (page_ + 1) * pageSize_; ++i)
-        items.push_back(engine_.candidate(i).text);
+        items.push_back(CombinedCandidate(i));
     // 触摸键盘弹出时：查询其屏幕区域，候选窗会避让到键盘上方
     UpdateKeyboardState();
     HWND owner = GetForegroundWindow();
@@ -653,10 +730,43 @@ void TextService::CommitIndex(ITfContext* pic, int idx) {
     std::wstring text = engine_.Commit(idx);  // 内部已学习 + 保存 + Clear
     composing_ = false;
     page_ = 0;
+    pinyinTools_.clear();
     assoc_.clear();
     candWnd_.Hide();
     ApplyCommit(pic, text);
     StartAssoc(pic);   // v3.0：上屏后立刻给出「下一个词」联想（可连续链式选词）
+}
+
+// v3.3 P1-3：按「引擎候选 + 组合内工具候选」的合并索引提交
+void TextService::CommitCombinedIndex(ITfContext* pic, int idx) {
+    int tc = (int)pinyinTools_.size();
+    if (idx < 0) return;
+    if (idx >= tc) { CommitIndex(pic, idx - tc); return; }
+    std::wstring text = pinyinTools_[(size_t)idx];
+    engine_.Clear();
+    composing_ = false;
+    page_ = 0;
+    pinyinTools_.clear();
+    assoc_.clear();
+    candWnd_.Hide();
+    ApplyCommit(pic, text);
+    StartAssoc(pic);
+}
+
+void TextService::ShowToolExpr() {
+    if (!toolExprActive_ || exprTools_.empty()) return;
+    std::vector<std::wstring> items(exprTools_.begin(), exprTools_.end());
+    UpdateKeyboardState();
+    HWND owner = GetForegroundWindow();
+    candWnd_.Show(items, 0, 1, false, false, CaretPoint(), owner, true);
+}
+
+void TextService::ClearToolExpr() {
+    bool had = toolExprActive_;
+    toolExprActive_ = false;
+    exprTools_.clear();
+    exprReplaceChars_ = 0;
+    if (had && !composing_ && assoc_.empty() && candWnd_.IsVisible()) candWnd_.Hide();
 }
 
 // ---- 智能联想（v3.0）----
@@ -699,16 +809,31 @@ void TextService::CommitAssocIndex(ITfContext* pic, int idx) {
 
 void TextService::OnCandidateClick(int index) {
     if (!composing_) {
+        if (toolExprActive_ && index >= 0 && index < (int)exprTools_.size()) {
+            std::wstring pick = exprTools_[(size_t)index];
+            int n = exprReplaceChars_;
+            toolExprActive_ = false;
+            exprTools_.clear();
+            exprReplaceChars_ = 0;
+            candWnd_.Hide();
+            ApplyToolReplace(ctx_, pick, n);
+            return;
+        }
         if (!assoc_.empty()) CommitAssocIndex(ctx_, index);
         return;
     }
-    if (index < 0 || index >= engine_.candidateCount()) return;
-    CommitIndex(ctx_, index);
+    if (index < 0 || index >= TotalCandidates()) return;
+    CommitCombinedIndex(ctx_, index);
+}
+
+void TextService::ApplyToolReplace(ITfContext* pic, const std::wstring& text, int chars) {
+    exprReplaceChars_ = chars;
+    RequestEdit(kOpToolReplace, text, pic);
 }
 
 void TextService::OnWheel(int dir) {
     if (!composing_) return;
-    int total = engine_.candidateCount();
+    int total = TotalCandidates();
     int pageCount = (total + pageSize_ - 1) / pageSize_;
     int np = page_ + dir;
     if (np >= 0 && np < pageCount) { page_ = np; ShowCandidates(); }
@@ -753,6 +878,9 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM l
     bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
     if (ctrl || alt) return S_OK;
+    if (!composing_ && HasToolExpr()) {
+        if ((k >= '1' && k <= '9') || k == VK_ESCAPE || k == VK_SPACE) { *pfEaten = TRUE; return S_OK; }
+    }
     if (!composing_ && !assoc_.empty()) {
         if ((k >= '1' && k <= '9') || k == VK_ESCAPE || k == VK_SPACE) { *pfEaten = TRUE; return S_OK; }
     }
@@ -762,7 +890,7 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM l
             k == VK_OEM_7 || k == VK_OEM_COMMA || k == VK_OEM_PERIOD) {
             *pfEaten = TRUE;
         }
-        // - / = 翻页（与主流拼音一致）；按住 Shift 时放行给宿主输出 _ +
+        // - / = 翻页；按住 Shift 时放行给宿主输出 _ +
         if ((k == VK_OEM_MINUS || k == VK_OEM_PLUS) && !(GetKeyState(VK_SHIFT) & 0x8000)) *pfEaten = TRUE;
         wchar_t pp[2];
         if (MapPunct(k, pp)) *pfEaten = TRUE;   // 组合中按标点：提交首选 + 上屏标点
@@ -770,7 +898,7 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM l
     }
     if (!chineseMode_) return S_OK;
     if (k >= 'A' && k <= 'Z') {
-        // v3.1：Shift+字母 在非组合态直接放行，输出大写英文（与 QQ 拼音等一致）
+        // v3.1：Shift+字母 在非组合态直接放行，输出大写英文
         if (GetKeyState(VK_SHIFT) & 0x8000) return S_OK;
         *pfEaten = TRUE; return S_OK;
     }
@@ -804,6 +932,43 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPara
     EnsureEngine();
     CheckSettings();
 
+    // v3.3 P1-3：光标前 '=' 求值候选（行内计算 / 单位换算 / date= / time=）
+    if (!composing_ && toolExprActive_ && !exprTools_.empty()) {
+        if (k >= '1' && k <= '9') {
+            int idx = (int)(k - '1');
+            if (idx < (int)exprTools_.size()) {
+                std::wstring pick = exprTools_[(size_t)idx];
+                int n = exprReplaceChars_;
+                toolExprActive_ = false;
+                exprTools_.clear();
+                exprReplaceChars_ = 0;
+                candWnd_.Hide();
+                SetContext(pic);
+                ApplyToolReplace(pic, pick, n);
+            }
+            *pfEaten = TRUE;
+            return S_OK;
+        }
+        if (k == VK_SPACE) {
+            std::wstring pick = exprTools_[0];
+            int n = exprReplaceChars_;
+            toolExprActive_ = false;
+            exprTools_.clear();
+            exprReplaceChars_ = 0;
+            candWnd_.Hide();
+            SetContext(pic);
+            ApplyToolReplace(pic, pick, n);
+            *pfEaten = TRUE;
+            return S_OK;
+        }
+        if (k == VK_ESCAPE || k == VK_BACK) {
+            ClearToolExpr();
+            if (k == VK_ESCAPE) { *pfEaten = TRUE; return S_OK; }
+        } else {
+            ClearToolExpr();
+        }
+    }
+
     // 联想状态：1-9 / 空格 选词（选中后继续链式联想）；Esc / 退格 收起；其它键收起联想后照常处理
     if (!composing_ && !assoc_.empty()) {
         if (k >= '1' && k <= '9') {
@@ -835,6 +1000,17 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPara
             ApplyUpdate(pic);
             ShowCandidates();
             *pfEaten = TRUE;
+            return S_OK;
+        }
+        // v3.3 P1-3：不吞 '='，放行给宿主打出后再读光标前文本求值显示候选
+        if (k == VK_OEM_PLUS && !(GetKeyState(VK_SHIFT) & 0x8000) && toolsEnabled_) {
+            SetContext(pic);
+            ClearAssoc();
+            exprTools_.clear();
+            toolExprActive_ = false;
+            exprReplaceChars_ = 0;
+            RequestEdit(kOpToolEval, L"", pic);
+            if (toolExprActive_ && !exprTools_.empty()) ShowToolExpr();
             return S_OK;
         }
         wchar_t p[2];
@@ -873,10 +1049,11 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPara
     }
     bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     if (k == VK_SPACE) {
-        if (engine_.candidateCount() > 0) {
-            CommitIndex(pic, std::min(page_ * pageSize_, engine_.candidateCount() - 1));
+        int total = TotalCandidates();
+        if (total > 0) {
+            CommitCombinedIndex(pic, std::min(page_ * pageSize_, total - 1));
         } else {
-            // 无候选：把拼音字母原样上屏（与多数输入法一致）
+            // 无候选：把拼音字母原样上屏
             std::wstring raw = Utf8ToWide(engine_.display());
             engine_.Clear();
             composing_ = false;
@@ -905,7 +1082,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPara
     }
     if (k >= '1' && k <= '9' && !shiftHeld) {
         int idx = page_ * pageSize_ + (int)(k - '1');
-        if (idx < engine_.candidateCount()) CommitIndex(pic, idx);
+        if (idx < TotalCandidates()) CommitCombinedIndex(pic, idx);
         *pfEaten = TRUE;
         return S_OK;
     }
@@ -915,7 +1092,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPara
         return S_OK;
     }
     if (k == VK_RIGHT || k == VK_NEXT || (k == VK_OEM_PLUS && !shiftHeld)) {
-        int total = engine_.candidateCount();
+        int total = TotalCandidates();
         if ((page_ + 1) * pageSize_ < total) { ++page_; ShowCandidates(); }
         *pfEaten = TRUE;
         return S_OK;
@@ -925,11 +1102,19 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPara
         wchar_t pk[2];
         if (MapPunct(k, pk, true)) {
             std::wstring text;
-            if (engine_.candidateCount() > 0) text = engine_.Commit(std::min(page_ * pageSize_, engine_.candidateCount() - 1));
-            else text = Utf8ToWide(engine_.display());
-            engine_.Clear();
+            int total = TotalCandidates();
+            if (total > 0) {
+                int idx = std::min(page_ * pageSize_, total - 1);
+                int tc = (int)pinyinTools_.size();
+                if (idx < tc) { text = pinyinTools_[(size_t)idx]; engine_.Clear(); }
+                else text = engine_.Commit(idx - tc);   // 学习
+            } else {
+                text = Utf8ToWide(engine_.display());
+                engine_.Clear();
+            }
             composing_ = false;
             page_ = 0;
+            pinyinTools_.clear();
             candWnd_.Hide();
             text += pk;
             ApplyCommit(pic, text);
@@ -1054,11 +1239,43 @@ bool TextService::HandlePacketChar(ITfContext* pic, wchar_t c, WINBOOL* pfEaten)
     EnsureEngine();
     CheckSettings();
 
+    if (!composing_ && HasToolExpr()) {
+        if (c >= '1' && c <= '9') {
+            int idx = (int)(c - '1');
+            if (idx < (int)exprTools_.size()) {
+                std::wstring pick = exprTools_[(size_t)idx];
+                int n = exprReplaceChars_;
+                toolExprActive_ = false;
+                exprTools_.clear();
+                exprReplaceChars_ = 0;
+                candWnd_.Hide();
+                SetContext(pic);
+                ApplyToolReplace(pic, pick, n);
+            }
+            *pfEaten = TRUE;
+            return true;
+        }
+        if (c == ' ') {
+            std::wstring pick = exprTools_[0];
+            int n = exprReplaceChars_;
+            toolExprActive_ = false;
+            exprTools_.clear();
+            exprReplaceChars_ = 0;
+            candWnd_.Hide();
+            SetContext(pic);
+            ApplyToolReplace(pic, pick, n);
+            *pfEaten = TRUE;
+            return true;
+        }
+        if (c == 0x1B) { ClearToolExpr(); *pfEaten = TRUE; return true; }
+        ClearToolExpr();
+    }
+
     // 触摸优化布局的「候选页」键：0xF003 下一页 / 0xF004 上一页
     if (c == kTkbNextPage || c == kTkbPrevPage) {
         if (!composing_) return false;
         SetContext(pic);
-        int total = engine_.candidateCount();
+        int total = TotalCandidates();
         int pageCount = (total + pageSize_ - 1) / pageSize_;
         int np = page_ + (c == kTkbNextPage ? 1 : -1);
         if (np >= 0 && np < pageCount) { page_ = np; ShowCandidates(); }
@@ -1129,8 +1346,9 @@ bool TextService::HandlePacketChar(ITfContext* pic, wchar_t c, WINBOOL* pfEaten)
         return true;
     }
     if (c == ' ') {
-        if (engine_.candidateCount() > 0) {
-            CommitIndex(pic, std::min(page_ * pageSize_, engine_.candidateCount() - 1));
+        int total = TotalCandidates();
+        if (total > 0) {
+            CommitCombinedIndex(pic, std::min(page_ * pageSize_, total - 1));
         } else {
             std::wstring raw = Utf8ToWide(engine_.display());
             engine_.Clear();
@@ -1159,18 +1377,26 @@ bool TextService::HandlePacketChar(ITfContext* pic, wchar_t c, WINBOOL* pfEaten)
     }
     if (c >= '1' && c <= '9') {
         int idx = page_ * pageSize_ + (int)(c - '1');
-        if (idx < engine_.candidateCount()) CommitIndex(pic, idx);
+        if (idx < TotalCandidates()) CommitCombinedIndex(pic, idx);
         *pfEaten = TRUE;
         return true;
     }
     wchar_t mapped = TouchPunct(c);
     if (mapped) {
         std::wstring text;
-        if (engine_.candidateCount() > 0) text = engine_.Commit(std::min(page_ * pageSize_, engine_.candidateCount() - 1));
-        else text = Utf8ToWide(engine_.display());
-        engine_.Clear();
+        int total = TotalCandidates();
+        if (total > 0) {
+            int idx = std::min(page_ * pageSize_, total - 1);
+            int tc = (int)pinyinTools_.size();
+            if (idx < tc) { text = pinyinTools_[(size_t)idx]; engine_.Clear(); }
+            else text = engine_.Commit(idx - tc);
+        } else {
+            text = Utf8ToWide(engine_.display());
+            engine_.Clear();
+        }
         composing_ = false;
         page_ = 0;
+        pinyinTools_.clear();
         candWnd_.Hide();
         text.push_back(mapped);
         ApplyCommit(pic, text);

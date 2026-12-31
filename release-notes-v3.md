@@ -21,8 +21,8 @@
 ## 🐞 补丁（已包含在本附件）
 
 **补丁 2**
-- 修复 `-` / `=` 不能翻页：组合状态下 `-` 上一页、`=` 下一页（与主流拼音一致，Shift 组合仍输出 `_` `+`）
-- 修复候选窗出现在宿主窗口左上角而非光标处：对 `rcCaret` 为空的宿主（Chromium / Electron，如豆包、VS Code、浏览器）回退到 `GetCaretPos`，再回退到鼠标位置
+- 修复 `-` / `=` 不能翻页：组合状态下 `-` 上一页、`=` 下一页（Shift 组合仍输出 `_` `+`）
+- 修复候选窗出现在宿主窗口左上角而非光标处：对 `rcCaret` 为空的宿主（Chromium / Electron，如 VS Code、浏览器）回退到 `GetCaretPos`，再回退到鼠标位置
 - 修复设置中心「关于」页仓库地址一行被下方按钮遮挡
 - 说明：旧版安装脚本的 COM 注册未更新指向新 DLL 时，Windows 仍会加载旧版 DLL —— 请重新运行 `install.bat` 或 `XuyuanIME-IME-Setup.exe register <新 DLL>`，并重启所有占用输入法的已开窗口
 
@@ -45,4 +45,4 @@
 
 ## 🗣 许愿
 
-下一步做什么，Issue 里说。完整更新记录见仓库 [CHANGELOG.md](https://github.com/HongJintao/VoiceIME/blob/main/CHANGELOG.md)。
+下一步做什么，Issue 里说。完整更新记录见仓库 [CHANGELOG.md](https://github.com/HongJintao/XuyuanIME/blob/main/CHANGELOG.md)。

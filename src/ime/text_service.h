@@ -73,8 +73,13 @@ public:
     // 触摸键盘（InputPane）显隐回调
     void OnKeyboardChanged(bool shown, const RECT* rc);
 
+    // v3.3 P1-3：联想栏小工具候选 / 行内表达式（计算、单位、日期、emoji、标点）
+    void ClearToolExpr();
+    bool HasToolExpr() const { return toolExprActive_ && !exprTools_.empty(); }
+
     // edit session 回调
-    enum EditOp { kOpUpdate = 1, kOpCommit = 2, kOpCancel = 3, kOpInsert = 4 };
+    enum EditOp { kOpUpdate = 1, kOpCommit = 2, kOpCancel = 3, kOpInsert = 4,
+                  kOpToolEval = 5, kOpToolReplace = 6 };
     void DoEdit(int op, const std::wstring& text, ITfContext* ctx, TfEditCookie ec);
 
 private:
@@ -122,7 +127,7 @@ private:
     bool ApplyCommit(ITfContext* pic, const std::wstring& text);
     void ApplyInsert(ITfContext* pic, const std::wstring& text);
     void CancelComposition(ITfContext* pic);
-    void CommitCompositionOnFocusLoss();   // v3.1：焦点离开/切输入法时像 QQ 拼音一样把当前首选词上屏
+    void CommitCompositionOnFocusLoss();   // v3.1：焦点离开/切输入法时把当前首选词上屏
     void CommitIndex(ITfContext* pic, int idx);
     void ShowCandidates();
     bool MapPunct(WPARAM vkey, wchar_t out[2], bool advance = false) const;
@@ -135,6 +140,18 @@ private:
     void ClearAssoc();
     void ShowAssoc();
     void CommitAssocIndex(ITfContext* pic, int idx);
+
+    // ---- v3.3 联想栏小工具（P1-3）----
+    bool toolsEnabled_ = true;
+    std::vector<std::wstring> pinyinTools_;   // 当前拼音的组合内工具候选（rq/sj/xq/emoji/标点）
+    bool toolExprActive_ = false;             // 光标前 '=' 触发的行内结果候选
+    std::vector<std::wstring> exprTools_;     // 表达式/单位换算/date= 的候选
+    int exprReplaceChars_ = 0;                // 接受时需从光标前删除的 UTF-16 长度（含 '='）
+    int TotalCandidates() const;
+    std::wstring CombinedCandidate(int idx) const;
+    void CommitCombinedIndex(ITfContext* pic, int idx);
+    void ShowToolExpr();
+    void ApplyToolReplace(ITfContext* pic, const std::wstring& text, int chars);
 
     // ---- 触摸键盘 / 触屏输入 ----
     void UpdateKeyboardState();

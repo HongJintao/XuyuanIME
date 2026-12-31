@@ -1,15 +1,16 @@
 # 许愿输入法 v3 架构说明
 
-> v2 时代定的文件名沿用至今（`docs/ARCHITECTURE-v2.md`），内容已更新到 v3.0.0。
+> v2 时代定的文件名沿用至今（`docs/ARCHITECTURE-v2.md`），内容已更新到 v3.3.0。
 
 ## 组件
 
 | 组件 | 源码 | 产物 | 作用 |
 |---|---|---|---|
-| TSF 文本服务 | `src/ime/` | `XuyuanIME-IME.dll` | 注册为系统输入法（CLSID 见 `guids.h`），处理按键、组字、候选窗、上屏、智能联想、触摸键盘 |
+| TSF 文本服务 | `src/ime/` | `XuyuanIME-IME.dll` | 注册为系统输入法（CLSID 见 `guids.h`），处理按键、组字、候选窗、上屏、智能联想、联想栏小工具、触摸键盘 |
+| 小工具规则 | `src/ime/tool_candidates.h` | 编进 DLL | 行内四则运算 / 单位换算 / 日期时间 / emoji 与标点候选（纯逻辑） |
 | 拼音引擎 | `src/engine/` | 编进 DLL | 词典加载、DP 整句解码、上下文 bigram 重排、用户词学习、上屏联想 |
 | 注册工具 | `src/tools/ime_setup.cpp` | `XuyuanIME-IME-Setup.exe` | `register <dll>` / `unregister` / `activate` |
-| 引擎自检 | `src/engine/selftest_main.cpp` | `XuyuanIME-IME-Selftest.exe` | 56 项单元测试（argv：dict [user] [bigram]） |
+| 引擎自检 | `src/engine/selftest_main.cpp` | `XuyuanIME-IME-Selftest.exe` | 71 项单元测试（argv：dict [user] [bigram]） |
 | 设置中心 | `src/tools/settings_gui.cpp` | `XuyuanIME-Settings.exe` | 6 页 Tab：输入 / 外观 / 词库 / 语音 / 高级 / 关于 |
 | 词典构建 | `scripts/dict_builder.py`、`lm_builder.py` | `dictionary.bin`、`bigram.bin` | jieba + phrase_pinyin + pypinyin → VDICT02；语料共现 → bigram |
 | 语音条 | `src/voiceime/` | `XuyuanIME\XuyuanIME.exe` | sherpa-onnx 流式 Zipformer 本地语音输入，独立进程，悬浮条 + 托盘 |
@@ -18,11 +19,12 @@
 
 - 安装目录：`%LOCALAPPDATA%\Programs\XuyuanIME`（DLL / 工具 / `dict\` / `XuyuanIME\` 语音条）
 - 数据目录：`%APPDATA%\XuyuanIME`
-  - `settings.ini`：`[general]` 输入参数（fuzzy_mask / abbrev / prefix / lm / assoc / page_size / max_cands / lm_lambda）、`[ui]` 候选窗样式、`[feed]` 热梗更新源
+  - `settings.ini`：`[general]` 输入参数（fuzzy_mask / abbrev / prefix / lm / assoc / page_size / max_cands / lm_lambda / tools）、`[ui]` 候选窗样式、`[feed]` 热梗更新源
   - `user_dict.tsv`：用户词 / 导入词 / 热梗词（权重合并，即时落盘）
+  - `learned_hotwords.txt`：v3.2 纠错学习词库（重启语音条后参与识别前偏置）
 - 语音条配置：`XuyuanIME\config.ini`
-  - `[general]` 热键 / 线程 / 上屏方式 / 断句 / 设备 / `intercept_win_h`
-  - `[asr]` 模型目录与四个模型文件 / 解码方式 / beam / provider / 最长单句
+  - `[general]` 热键 / 线程 / 上屏方式 / 断句 / 设备 / `intercept_win_h` / `punct_mode` / `hold_hotkey` / `learn_hotkey` / `learn_corrections` / `live_commit` / `spoken_cleanup`
+  - `[asr]` 模型目录与四个模型文件 / 解码方式 / beam / provider / 最长单句 / `hotwords_bias` / `hotwords_score`
   - `[ui]` 语音条字体、字号、圆角、不透明度、配色
   - `[window]` 悬浮条位置
 - 词库：`dict\dictionary.bin`（7.25 MB，357,813 词条，409 音节）、`dict\bigram.bin`（10.1 MB，约 152 万条搭配）
@@ -50,12 +52,16 @@ n_words × { float freq | u8 nsyll | u8 wlen | u16 syll[nsyll] | utf8 word }
 
 - `text_service.cpp`：`ITfKeyEventSink` / `ITfComposition` / `ITfEditSession`；每按键比对 `settings.ini` mtime 热加载 `[general]` 与 `[ui]`
 - 智能联想状态机：上屏后进入 predict 状态，`1-9` 选词 → 链式；Esc / Backspace / 其他按键退出
+- 联想栏小工具（v3.3）：组合态把 `tool_candidates.h` 产出的 `rq/sj/xq` 与 emoji/标点候选与引擎候选合并显示（工具候选置顶）；非组合态按 `=` 不吞键，用 `kOpToolEval` 同步编辑会话读取光标前 96 个 UTF-16 单元求值，接受后用 `kOpToolReplace` 原位替换
 - `candidate_window.cpp`：GDI 自绘圆角候选窗，`CandidateStyle` + `SetStyle`；`opacity < 100` 才加 `WS_EX_LAYERED`
 - `touch_keyboard.h`：Win10/Win11 触摸键盘的 VK / PUA 翻页键（0xF003 / 0xF004）与触控布局适配
 
 ## 语音条
 
-- 录音（WASAPI）→ sherpa-onnx 流式 Zipformer 中文 int8 识别（边录边出字）→ 结束 / 停顿后按 `paste_mode` 上屏（SendInput Unicode 或剪贴板粘贴），自动补句号
+- 录音（waveIn 共享模式）→ sherpa-onnx 流式 Zipformer 中文 int8 识别（边录边出字）→ 终稿管线：热词替换 →（可选）口语整理 → 标点判定引擎 → 可选尾空格 → 上屏（SendInput Unicode 或剪贴板粘贴）
+- v3.3 流式上屏（`stream_core.h`）：点按模式把跨两帧稳定前缀增量 `SendUnicodeText`；收尾 `PlanFinalReconcile` 计算退格数与后缀，不一致自动退格修正
+- v3.2 口语整理（`cleanup_core.h`）：改口截断、卡壳合并、句首口头语清理、标点整理；默认关闭
+- 按住说话：默认右 Alt，`hold_hotkey` 可改/可关；按住期间其它键自动取消手势
 - 悬浮条 `WS_EX_NOACTIVATE`，点击不抢前台焦点；实时电平条（原子变量 + 定时重绘）
 - `intercept_win_h=1`：`WH_KEYBOARD_LL` 吞掉 `Win+H` 并 `PostMessage(WM_APP_WINH)` 唤起语音条（默认关闭）
 

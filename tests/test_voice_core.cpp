@@ -111,24 +111,24 @@ static void TestLearn() {
     CheckTrue("learnable-ok", IsLearnableTerm(L"洪金涛"));
     CheckTrue("learnable-reject-digit", !IsLearnableTerm(L"12345"));
 
-    std::wstring hw = L"# comment\n小狼豪=>小狼毫\nvoice ime=>VoiceIME\n";
-    std::wstring learned = L"# learned\n洪金涛\n小狼毫\n";
+    std::wstring hw = L"# comment\n小蓝帽=>小蓝帽\nvoice ime=>VoiceIME\n";
+    std::wstring learned = L"# learned\n洪金涛\n小蓝帽\n";
     auto terms = CollectHotwordTargets(hw, learned);
     CheckTrue("targets-count", terms.size() == 3);
-    CheckTrue("targets-order", terms.size() == 3 && terms[0] == L"小狼毫" && terms[1] == L"VoiceIME" && terms[2] == L"洪金涛");
+    CheckTrue("targets-order", terms.size() == 3 && terms[0] == L"小蓝帽" && terms[1] == L"VoiceIME" && terms[2] == L"洪金涛");
 
     std::unordered_set<std::wstring> vocab;
-    for (wchar_t c : std::wstring(L"小狼毫")) vocab.insert(std::wstring(1, c));
+    for (wchar_t c : std::wstring(L"小蓝帽")) vocab.insert(std::wstring(1, c));
     // VoiceIME 的字符不在词表 → 跳过；洪金涛的 洪/涛 不在词表 → 跳过
     int skipped = -1;
     std::wstring buf = BuildHotwordsWide(terms, vocab, &skipped);
-    CheckEq("bias-encode", buf, L"小 狼 毫\n");
+    CheckEq("bias-encode", buf, L"小 蓝 帽\n");
     CheckTrue("bias-skipped", skipped == 2);
 
     std::unordered_set<std::wstring> vocab2 = vocab;
     vocab2.insert(L"洪"); vocab2.insert(L"涛"); vocab2.insert(L"金");
     std::wstring buf2 = BuildHotwordsWide(terms, vocab2, &skipped);
-    CheckEq("bias-encode-2", buf2, L"小 狼 毫\n洪 金 涛\n");
+    CheckEq("bias-encode-2", buf2, L"小 蓝 帽\n洪 金 涛\n");
 }
 
 int main() {

@@ -13,15 +13,17 @@
 ## 提交代码
 
 1. 源码结构：
-   - `src/ime/`：TSF 文本服务、候选窗自绘、触摸键盘（编进 `XuyuanIME-IME.dll`）
+   - `src/ime/`：TSF 文本服务、候选窗自绘、触摸键盘、联想栏小工具（`tool_candidates.h`，编进 `XuyuanIME-IME.dll`）
    - `src/engine/`：自研拼音引擎与自检（`selftest_main.cpp`）
    - `src/tools/`：注册器 `ime_setup.cpp`、设置中心 `settings_gui.cpp`
-   - `src/voiceime/`：悬浮语音条（`xuyuan.cpp`，sherpa-onnx C API）
+   - `src/voiceime/`：悬浮语音条（`xuyuan.cpp`，sherpa-onnx C API）、标点 / 口语整理 / 流式上屏纯逻辑头文件（`punct_engine.h`、`cleanup_core.h`、`stream_core.h`、`learn_core.h`）
+   - `tests/`：Linux 纯逻辑单测（`test_voice_core.cpp`、`test_voice_p1.cpp`）
    - `scripts/`：词典 / bigram 构建、交叉编译脚本
 2. 构建方式见 [docs/BUILD.md](docs/BUILD.md)。
 3. 跟随现有风格：C++17、4 空格缩进、`static` 函数、全局配置集中在文件顶部，**不引入第三方运行时依赖**。
 4. 新增配置项请同时写入 `EnsureDefaultConfig()` 与 `package/config.default.ini`（语音条）/ 设置界面（输入法）。
-5. 改动引擎请跑一遍自检（应保持全过），并在 PR 里贴结果。
+5. 改动引擎请跑一遍自检（应保持全过），改动语音/小工具逻辑请同步跑 `tests/` 下的纯逻辑单测，并在 PR 里贴结果。
+6. 文档与界面文案不提及任何第三方输入法品牌，避免商标与侵权风险。
 
 ## 词库与热梗
 

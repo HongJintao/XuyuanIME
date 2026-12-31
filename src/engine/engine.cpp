@@ -145,7 +145,7 @@ struct ImeEngine::Impl {
     std::unordered_map<std::string, std::vector<int>> bucket2; // >=2 字母 key，按前 2 字母分桶
     std::unordered_map<std::string, std::vector<int>> abbrevIdx; // 简拼 -> 词 id
 
-    // v3.1：用户词库索引（支持导入 QQ 拼音等上万条词库后仍 O(1) 查找，不再线性扫）
+    // v3.1：用户词库索引（支持导入外部上万条词库后仍 O(1) 查找，不再线性扫）
     std::unordered_map<char, std::vector<int>> userHeadIdx;      // 首字母 -> 用户词 uid
     std::unordered_map<std::string, std::vector<int>> userBucket1; // 1 字母 key -> uid
     std::unordered_map<std::string, std::vector<int>> userBucket2; // 前 2 字母 -> uid
@@ -429,7 +429,7 @@ struct ImeEngine::Impl {
         }
         return (p != letters.size() || ab.size() > 8) ? std::string() : ab;
     }
-    // 校验外部给出的音节长度串（如 QQ 拼音 kuai'le -> "43"）：每位 1..maxSyllLen 且总和等于字母数
+    // 校验外部给出的音节长度串（如 kuai'le -> "43"）：每位 1..maxSyllLen 且总和等于字母数
     static bool ValidSyllLens(const std::string& lens, const std::string& letters) {
         if (lens.empty()) return false;
         size_t sum = 0;

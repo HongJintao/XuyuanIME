@@ -40,6 +40,8 @@
 #include "../ime/ime_active.h"   // v3.1：与输入法 DLL 共享的激活登记（状态栏跟随输入法显隐）
 #include "punct_engine.h"          // v3.2：语音标点判定引擎（纯逻辑）
 #include "learn_core.h"            // v3.2：人机共驾——纠错选词提取 / 热词偏置编码
+#include "stream_core.h"           // v3.3 P1-1：语音流式上屏稳定前缀 / 收尾对账
+#include "cleanup_core.h"          // v3.3 P1-2：口语整理规则引擎
 
 // ---------------------------------------------------------------- constants
 static const wchar_t* kWndClass  = L"XuyuanIME_FloatingBar";
@@ -108,6 +110,10 @@ static UINT g_hotkeyLearnMod = MOD_CONTROL | MOD_ALT, g_hotkeyLearnVk = 'L';
 static bool g_learnEnabled = true;
 static bool g_hotwordsBias = true;
 static float g_hotwordsScore = 1.5f;
+static bool g_spokenCleanup = false;                   // v3.3 P1-2：口语整理（默认关）
+static bool g_liveCommit = true;                       // v3.3 P1-1：点按模式边说边出字（默认开）
+static std::wstring g_liveCommitted;                   // 本次说话已流式上屏的前缀（worker 线程）
+static std::wstring g_livePrevPartial;                 // 上一帧识别结果（worker 线程）
 static std::string g_hotwordsBufUtf8;                   // 持久化：sherpa recognizer 持有指针
 static std::wstring g_lastEmitted;                      // 最近一次语音上屏文本（纠错 diff 用）
 
@@ -325,6 +331,8 @@ static void EnsureDefaultConfig() {
     IniWriteStr(L"general", L"hold_hotkey", L"RAlt");     // v3.2：按住说话（默认右 Alt；留空/off 关闭）
     IniWriteStr(L"general", L"learn_hotkey", L"Ctrl+Alt+L"); // v3.2：选中改好的词后按它记住
     IniWriteInt(L"general", L"learn_corrections", 1);     // v3.2：纠错学习回流（0 关闭）
+    IniWriteInt(L"general", L"live_commit", 1);           // v3.3：点按模式流式上屏（边说边出字）
+    IniWriteInt(L"general", L"spoken_cleanup", 0);        // v3.3：口语整理（默认关闭）
     IniWriteStr(L"general", L"endpoint_silence", L"0.8"); // 持续监听：静音多少秒后自动断句
     IniWriteInt(L"general", L"input_device", -1);        // -1 = 系统默认录音设备；启动日志会列出可用索引
     IniWriteInt(L"general", L"intercept_win_h", 0);      // 1 = 拦截 Win+H 打开许愿语音条
@@ -407,6 +415,8 @@ static void LoadBehaviorFromIni() {
     bool legacyAuto = IniInt(L"general", L"auto_punct", 1) != 0;
     g_punctMode = xuyuan::ParsePunctMode(pm, legacyAuto);
     g_learnEnabled = IniInt(L"general", L"learn_corrections", 1) != 0;
+    g_liveCommit = IniInt(L"general", L"live_commit", 1) != 0;
+    g_spokenCleanup = IniInt(L"general", L"spoken_cleanup", 0) != 0;
 }
 
 // v3.2：按住说话热键（单键，允许 RAlt/LAlt/RCtrl/LCtrl/RShift/LShift/Space/F1-F24 等；留空/off 关闭）
@@ -814,25 +824,81 @@ static bool EndsWithSentencePunct(const std::wstring& s) {
     return wcschr(kEnds, s.back()) != nullptr;
 }
 
-static void EmitText(std::wstring text) {
+// v3.3：最终文本管线 = 热词替换 →（可选）口语整理 → 标点判定引擎 → 可选尾空格
+static std::wstring BuildFinalText(const std::wstring& raw) {
+    std::wstring text = raw;
     TrimInPlace(text);
-    if (text.empty()) return;
+    if (text.empty()) return text;
     text = ApplyHotwords(text);
-    // v3.2：标点判定引擎（完整/仅句末/空格/关闭 四档）替代原来的「句末补。」逻辑
+    if (g_spokenCleanup) text = xuyuan::CleanupSpokenText(text);
+    if (text.empty()) return text;
     text = xuyuan::ApplyPunctuationByMode(text, g_punctMode);
     if (g_appendSpace && !text.empty() && text.back() != L' ') text += L' ';
+    return text;
+}
+
+static void RememberEmitted(const std::wstring& text) {
+    std::lock_guard<std::mutex> l(g_uiMu);
+    g_lastEmitted = text;
+    while (!g_lastEmitted.empty() && (g_lastEmitted.back() == L' ' || g_lastEmitted.back() == L'\t'))
+        g_lastEmitted.pop_back();
+}
+
+static void EmitText(std::wstring text) {
+    text = BuildFinalText(text);
+    if (text.empty()) return;
     Log(L"EMIT: %s", text.c_str());
-    {
-        std::lock_guard<std::mutex> l(g_uiMu);
-        g_lastEmitted = text;
-        while (!g_lastEmitted.empty() && (g_lastEmitted.back() == L' ' || g_lastEmitted.back() == L'\t'))
-            g_lastEmitted.pop_back();
-    }
+    RememberEmitted(text);
     if (g_clipboardMode) {
         SendViaClipboard(text);
     } else {
         SendUnicodeText(text);
     }
+}
+
+// v3.3 P1-1：向宿主机发送 n 次退格（收尾对账修正用）
+static void SendBackspaces(int n) {
+    if (n <= 0) return;
+    std::vector<INPUT> in;
+    in.reserve((size_t)n * 2);
+    for (int i = 0; i < n; ++i) {
+        INPUT a;
+        memset(&a, 0, sizeof(a));
+        a.type = INPUT_KEYBOARD;
+        a.ki.wVk = VK_BACK;
+        in.push_back(a);
+        a.ki.dwFlags = KEYEVENTF_KEYUP;
+        in.push_back(a);
+    }
+    SendInput((UINT)in.size(), in.data(), sizeof(INPUT));
+    Sleep(10);
+}
+
+// v3.3 P1-1：点按模式收尾——已流式上屏部分与最终文本对账，前缀一致只补尾，不一致退格修正
+static void EmitPointFinal(const std::wstring& raw) {
+    std::wstring committed = g_liveCommitted;
+    g_liveCommitted.clear();
+    g_livePrevPartial.clear();
+    std::wstring finalText = BuildFinalText(raw);
+    if (committed.empty() || g_clipboardMode) {
+        if (finalText.empty()) return;
+        Log(L"EMIT: %s", finalText.c_str());
+        RememberEmitted(finalText);
+        if (g_clipboardMode) SendViaClipboard(finalText);
+        else SendUnicodeText(finalText);
+        return;
+    }
+    if (finalText.empty()) {
+        SendBackspaces(xuyuan::CountBackspaces(committed));
+        RememberEmitted(L"");
+        Log(L"LIVE final empty: backspaces=%d", xuyuan::CountBackspaces(committed));
+        return;
+    }
+    auto plan = xuyuan::PlanFinalReconcile(committed, finalText);
+    if (plan.backspaces > 0) SendBackspaces(plan.backspaces);
+    if (!plan.suffix.empty()) SendUnicodeText(plan.suffix);
+    RememberEmitted(finalText);
+    Log(L"EMIT live-final: %s (back=%d)", finalText.c_str(), plan.backspaces);
 }
 
 // ---------------------------------------------------------------- recognizer (worker thread)
@@ -953,6 +1019,19 @@ static void HandleAudio(const std::vector<float>& chunk) {
     }
     std::wstring t = GetStreamText();
     UpdatePartial(t);
+    // v3.3 P1-1：点按模式边说边出字——只把跨两帧都一致的稳定前缀增量发给宿主机
+    if (st == ST_POINT && g_liveCommit && !g_clipboardMode) {
+        std::wstring target = xuyuan::StableCommitTarget(g_livePrevPartial, t, g_liveCommitted);
+        if (!target.empty()) {
+            std::wstring chunk = target.substr(g_liveCommitted.size());
+            if (!chunk.empty()) {
+                SendUnicodeText(chunk);
+                g_liveCommitted = target;
+                Log(L"LIVE: %s", chunk.c_str());
+            }
+        }
+        g_livePrevPartial = t;
+    }
     if (st == ST_CONT && SherpaOnnxOnlineStreamIsEndpoint(g_recognizer, g_stream)) {
         if (!t.empty()) EmitText(t);
         SherpaOnnxOnlineStreamReset(g_recognizer, g_stream);
@@ -977,6 +1056,8 @@ static void HandleCmd(int cmd) {
         FlushAudioQueue();
         SherpaOnnxOnlineStreamReset(g_recognizer, g_stream);
         UpdatePartial(L"");
+        g_liveCommitted.clear();
+        g_livePrevPartial.clear();
         SetState(ST_POINT);
         RecorderStart();
     } else if (cmd == CMD_POINT_STOP) {
@@ -988,7 +1069,7 @@ static void HandleCmd(int cmd) {
         SherpaOnnxOnlineStreamReset(g_recognizer, g_stream);
         UpdatePartial(L"");
         SetState(ST_IDLE);
-        EmitText(t);
+        EmitPointFinal(t);
     } else if (cmd == CMD_CONT_START) {
         if (g_state.load() == ST_POINT) {
             RecorderStop();
@@ -996,7 +1077,7 @@ static void HandleCmd(int cmd) {
             std::wstring t = GetStreamText();
             SherpaOnnxOnlineStreamReset(g_recognizer, g_stream);
             UpdatePartial(L"");
-            EmitText(t);
+            EmitPointFinal(t);
         }
         if (g_state.load() == ST_CONT) return;
         FlushAudioQueue();

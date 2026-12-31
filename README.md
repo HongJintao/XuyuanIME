@@ -2,7 +2,7 @@
 
 **一个全自研、纯本地离线、长着 AI 脑子的 Windows 拼音 + 语音输入法。**
 
-不做别人的皮肤，不寄宿 Rime，不调云端接口。TSF 文本服务、拼音引擎、上下文语言模型、离线语音识别、DIY 候选窗，全部自己写。
+不做别人的皮肤，不寄宿第三方输入法内核，不调云端接口。TSF 文本服务、拼音引擎、上下文语言模型、离线语音识别、DIY 候选窗，全部自己写。
 打 `jintiantianqihenhao` → `今天天气很好`；上屏「今天」→ 候选窗自己接一句 `晚上 / 早上 / 生日 / 中午 …`；不想打字了，按一个热键，对着麦克风说就行。
 
 ![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?logo=windows&logoColor=white)
@@ -10,10 +10,10 @@
 ![MIT](https://img.shields.io/badge/license-MIT-green)
 ![离线](https://img.shields.io/badge/离线-零联网-blueviolet)
 ![零运行时](https://img.shields.io/badge/第三方运行时-不需要-orange)
-![版本](https://img.shields.io/badge/version-v3.2.0-ff69b4)
+![版本](https://img.shields.io/badge/version-v3.3.0-ff69b4)
 
 > ⭐ **如果它让你觉得「输入法还能这么玩」，点个 Star 就是对这个项目最大的加油。**
-> 下载：[Releases · v3.2.0](https://github.com/HongJintao/XuyuanIME/releases/tag/v3.2.0)（唯一附件 `XuyuanIME-v3.2.0.zip`，解压即用）
+> 下载：[Releases · v3.3.0](https://github.com/HongJintao/XuyuanIME/releases/tag/v3.3.0)（唯一附件 `XuyuanIME-v3.3.0.zip`，解压即用）
 
 ---
 
@@ -54,14 +54,13 @@
 
 ### 🤔 灵感来自哪里（以及我们借了哪些「前人的肩膀」）
 
-做之前把开源社区翻了一圈，挑几个最有启发的写在这里，也当感谢：
+做之前把开源社区翻了一圈，挑几个方向上的启发写在这里，也当感谢：
 
-- **Nova 星语** —— 用本地 GPT-2 给整句候选重打分，证明了「本地小模型 + 输入法」能出好句子；我们把它做成了更适合中文拼音的 bigram 上下文重排 + 上屏联想
-- **rime-ice 雾凇拼音** —— 长期维护、GitHub Actions 自动出词库包的范本；我们的「热梗词库 feed + 一键更新」就是学的这个思路（把词库当数据产品运营，而不是一次性烘进安装包）
-- **Weasel / Squirrel 的皮肤体系** —— `font_face / font_point / corner_radius / color_scheme` 这一套「纯文本 ini 就能换肤」的 DIY 思路，我们做成了设置界面 + settings.ini 双通道
-- **CapsWriter-Offline / VoxType** —— 离线语音输入法里「流式 + 热词替换 + 自动断句」的成熟玩法，以及悬浮胶囊 HUD 的交互；我们的语音条加了录音电平条、热词热加载、模型可换
+- **本地语言模型重排** —— 用本地小模型给整句候选重打分，证明了「本地小模型 + 输入法」能出好句子；我们把它做成了更适合中文拼音的 bigram 上下文重排 + 上屏联想
+- **词库运营思路** —— 长期维护、自动发布词库包的范本；我们的「热梗词库 feed + 一键更新」就是学的这个思路（把词库当数据产品运营，而不是一次性烘进安装包）
+- **纯文本 ini 换肤** —— 用配置文本就能换皮肤、调圆角配色的 DIY 思路，我们做成了设置界面 + settings.ini 双通道
+- **离线语音输入形态** —— 流式识别 + 热词替换 + 自动断句，以及悬浮胶囊 HUD 的交互；我们的语音条加了录音电平条、热词热加载、模型可换
 - **sherpa-onnx**（k2-fsa）—— 把流式 Zipformer 中文 int8 模型做成 C API，直接单文件 DLL 带走，纯本地低延迟
-- **Sime / 曦码 Xime / llm-ime** —— 探索「大模型进输入法」的同行们，让我们确信方向是对的
 
 ---
 
@@ -79,7 +78,7 @@
 
 ## 📦 下载安装（3 步上手）
 
-到 [Releases · v3.2.0](https://github.com/HongJintao/XuyuanIME/releases/tag/v3.2.0) 下载 **`XuyuanIME-v3.2.0.zip`**（约 150 MB，含自研输入法 + 离线语音条与模型 + 安装/备份/卸载脚本 + 源码 + 热梗词库）。
+到 [Releases · v3.3.0](https://github.com/HongJintao/XuyuanIME/releases/tag/v3.3.0) 下载 **`XuyuanIME-v3.3.0.zip`**（约 150 MB，含自研输入法 + 离线语音条与模型 + 安装/备份/卸载脚本 + 源码 + 热梗词库）。
 
 1. 解压 zip，双击 **`install.bat`**（弹 UAC 点「是」；会自动把旧版 VoiceIME 的数据迁移到 `%APPDATA%\XuyuanIME`）
 2. 任意输入框按 `Win+空格` 切到「**许愿输入法**」

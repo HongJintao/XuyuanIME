@@ -313,7 +313,7 @@ int main(int argc, char** argv) {
         e.SetSettings(st);
     }
 
-    // 7.9 v3.1：QQ 拼音风格用户词库（第 4 列音节边界 + 上万条量级索引）
+    // 7.9 v3.1：外部风格用户词库（第 4 列音节边界 + 上万条量级索引）
     if (!user.empty()) {
         const std::string qp = user + ".qq.tsv";
         {
@@ -330,7 +330,7 @@ int main(int argc, char** argv) {
         ExpectAny(q, "zez", "仄仄");            // 用户词库渐进补全
         ExpectAny(q, "alcesc", "阿蓝测试词");   // 用户词库混合简拼（a.l.c.e.s.c）
         bool okCnt = q.userWordCount() == 3;
-        std::printf("%s qq-style user dict: userWords=%zu (want 3)\n", okCnt ? "PASS" : "FAIL", q.userWordCount());
+        std::printf("%s syllable-style user dict: userWords=%zu (want 3)\n", okCnt ? "PASS" : "FAIL", q.userWordCount());
         if (okCnt) ++g_pass; else ++g_fail;
         // 重复行合并 + 权重覆盖 + 坏行忽略
         {
@@ -342,7 +342,7 @@ int main(int argc, char** argv) {
         ImeEngine q2;
         q2.Load(dict, qp);
         bool okDup = q2.userWordCount() == 3;
-        std::printf("%s qq-style user dict: duplicates merged / bad lines skipped -> userWords=%zu\n", okDup ? "PASS" : "FAIL", q2.userWordCount());
+        std::printf("%s syllable-style user dict: duplicates merged / bad lines skipped -> userWords=%zu\n", okDup ? "PASS" : "FAIL", q2.userWordCount());
         if (okDup) ++g_pass; else ++g_fail;
         std::remove(qp.c_str());
     }

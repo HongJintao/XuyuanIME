@@ -10,45 +10,55 @@
 | sherpa-onnx v2.0.4 Windows x64 shared MT Release | 语音条：`include/` + `lib/` + `bin/*.dll` |
 | Python 3 | 生成图标（`src/voiceime/make_icon.py`）、构建词典与 bigram |
 
-## 1. 引擎自检（Linux 本机）
+## 1. 纯逻辑单测（Linux 本机）
+
+```bash
+g++ -O2 -std=c++17 -Wall -Wextra -I src/voiceime -I src/ime tests/test_voice_core.cpp -o /tmp/test_voice_core && /tmp/test_voice_core
+# ALL PASS: 48 passed, 0 failed
+
+g++ -O2 -std=c++17 -Wall -Wextra -I src/voiceime -I src/ime tests/test_voice_p1.cpp -o /tmp/test_voice_p1 && /tmp/test_voice_p1
+# ALL PASS: 57 passed, 0 failed
+```
+
+## 2. 引擎自检（Linux 本机）
 
 ```bash
 g++ -O2 -std=c++17 -o /tmp/st src/engine/engine.cpp src/engine/selftest_main.cpp
 /tmp/st dictionary.bin /tmp/u.tsv out/bigram.bin
-# RESULT: pass=56 fail=0
+# RESULT: pass=71 fail=0
 ```
 
-## 2. 构建输入法四个产物
+## 3. 构建输入法四个产物
 
 ```bash
 bash scripts/build_ime.sh
 # 产物（默认写入 out/）：
-#   XuyuanIME-IME.dll           TSF 文本服务 + 拼音引擎
+#   XuyuanIME-IME.dll           TSF 文本服务 + 拼音引擎 + 联想栏小工具
 #   XuyuanIME-Settings.exe       设置中心（6 页 Tab，链接 comctl32 / urlmon / ole32）
 #   XuyuanIME-IME-Setup.exe      注册 / 激活工具
 #   XuyuanIME-IME-Selftest.exe   引擎自检
 ```
 
-## 3. 构建语音条
+## 4. 构建语音条
 
-需要 sherpa-onnx Windows 共享库（见脚本内 `SHERPA` / `CHAT/dl/x_sherpa/...` 路径设置）：
+需要 sherpa-onnx Windows 共享库（见脚本内 `SHERPA` / 路径设置）：
 
 ```bash
 bash src/voiceime/build.sh
 # 产物：release/XuyuanIME/XuyuanIME.exe
 ```
 
-## 4. 组装发布包
+## 5. 组装发布包
 
-发布包结构（见 Release 附件 `XuyuanIME-v3.0.0.zip`）：
+发布包结构（见 Release 附件 `XuyuanIME-v3.3.0.zip`）：
 
 ```
-XuyuanIME-v3.0.0/
+XuyuanIME-v3.3.0/
   install.bat / install.ps1 / uninstall.* / backup.* / restore.* / settings.bat
   XuyuanIME-IME.dll  XuyuanIME-Settings.exe  XuyuanIME-IME-Setup.exe  XuyuanIME-IME-Selftest.exe
   dict/{dictionary.bin,bigram.bin}
   XuyuanIME/{XuyuanIME.exe, config.ini, hotwords.txt, *.dll, models/…}
-  docs/ dicts/ scripts/ src/ README.md CHANGELOG.md THIRD_PARTY_NOTICES.md LICENSE
+  docs/ dicts/ scripts/ src/ tests/ README.md CHANGELOG.md THIRD_PARTY_NOTICES.md LICENSE
 ```
 
 ## 词典数据
